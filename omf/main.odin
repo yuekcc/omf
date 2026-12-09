@@ -1,0 +1,393 @@
+// 入口：解析参数、找或建会话、跑 headless 或交互模式。
+//
+// 用法（与 freehand-mini 的 Python 版一致）：
+//   omf                                 交互模式
+//   omf -p "列出当前目录的文件"          单次任务，最终回复打到 stdout
+//   omf --sessions                      列出会话
+//   omf --skills                        列出本目录会被告知的 skills
+//   omf -c                              继续本目录最近的会话
+//   omf --resume <会话 id 前缀> -p "继续"
+package main
+
+import "base:runtime"
+import "core:bufio"
+import "core:c/libc"
+import "core:encoding/json"
+import "core:fmt"
+import "base:intrinsics"
+import "core:os"
+import "core:strings"
+
+USAGE :: "usage: omf [-h] [--version] [--sessions] [--skills] [-p TASK] [--resume ID] \n" +
+	"           [-c] [--model MODEL] [--api-base URL] [--workdir DIR] [task]"
+
+HELP :: `commands:
+  /quit            exit
+  /status          turn and token counters
+  /skills          list the skills this session is told about
+  /transcript      show the transcript file path
+  /help            this text
+Any other /name that is a skill is sent as the message that asks for it. Anything else goes to the model.`
+
+// --- 中断 ---
+
+// interrupt_requested 由 Ctrl-C 的处理程序置位，主循环和工具轮询它。
+// 用原子操作读写：处理程序可能在别的线程上跑（Windows 的控制台事件）。
+interrupt_requested: u32
+
+on_sigint :: proc "c" (_: i32) {
+	intrinsics.atomic_store(&interrupt_requested, 1)
+}
+
+interrupt_pending :: proc "contextless" () -> bool {
+	return intrinsics.atomic_load(&interrupt_requested) != 0
+}
+
+clear_interrupt :: proc() {
+	intrinsics.atomic_store(&interrupt_requested, 0)
+}
+
+install_interrupt_handler :: proc() {
+	previous := libc.signal(libc.SIGINT, on_sigint)
+	// SIG_ERR 才会失败；新进程拿到的"上一个处理程序"是 SIG_DFL，也就是 0。
+	if cast(rawptr)previous == libc.SIG_ERR {
+		warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
+	}
+}
+
+// last_error_path 是崩溃时写诊断的位置；知道会话目录后就设上。
+last_error_path: string
+
+// omf_assertion_failure 在断言/越界失败时先留一份诊断，再按默认方式崩溃。
+omf_assertion_failure :: proc(
+	prefix: string,
+	message: string,
+	loc: runtime.Source_Code_Location,
+) -> ! {
+	text := fmt.aprintf("{}: {} ({}:{}:{})", prefix, message, loc.file_path, loc.line, loc.column)
+	warn(text)
+	if last_error_path != "" {
+		write_text(last_error_path, strings.concatenate({text, "\n"}))
+	}
+	runtime.default_assertion_failure_proc(prefix, message, loc)
+}
+
+// --- 参数 ---
+
+Args :: struct {
+	task:            string,
+	has_task:        bool,
+	print_task:      string,
+	has_print_task:  bool,
+	resume:          string,
+	has_resume:      bool,
+	cont:            bool,
+	model:           string,
+	has_model:       bool,
+	api_base:        string,
+	has_api_base:    bool,
+	workdir:         string,
+	has_workdir:     bool,
+	list_sessions:   bool,
+	list_skills:     bool,
+	show_version:    bool,
+	show_help:       bool,
+}
+
+// option_value 取一个选项的值：`--name=value` 或 `--name value`。
+option_value :: proc(
+	argv: []string,
+	index: ^int,
+	attached: string,
+	has_attached: bool,
+	option: string,
+) -> (string, bool) {
+	if has_attached {
+		return attached, true
+	}
+	if index^ + 1 >= len(argv) {
+		warn(fmt.aprintf("omf: {} needs a value", option))
+		return "", false
+	}
+	index^ += 1
+	return argv[index^], true
+}
+
+// parse_args 按 Python 版的 argparse 定义解析参数；出错时返回 false（调用方退 2）。
+parse_args :: proc(argv: []string) -> (Args, bool) {
+	args := Args{}
+	for index := 0; index < len(argv); index += 1 {
+		argument := argv[index]
+		attached := ""
+		has_attached := false
+		if strings.has_prefix(argument, "--") {
+			if equals := strings.index(argument, "="); equals > 0 {
+				attached = argument[equals + 1:]
+				argument = argument[:equals]
+				has_attached = true
+			}
+		}
+		switch argument {
+		case "-h", "--help":
+			args.show_help = true
+		case "--version":
+			args.show_version = true
+		case "--sessions":
+			args.list_sessions = true
+		case "--skills":
+			args.list_skills = true
+		case "-c", "--continue":
+			args.cont = true
+		case "-p", "--print":
+			value, ok := option_value(argv, &index, attached, has_attached, argument)
+			if !ok {
+				return args, false
+			}
+			args.print_task = value
+			args.has_print_task = true
+		case "--resume":
+			value, ok := option_value(argv, &index, attached, has_attached, argument)
+			if !ok {
+				return args, false
+			}
+			args.resume = value
+			args.has_resume = true
+		case "--model":
+			value, ok := option_value(argv, &index, attached, has_attached, argument)
+			if !ok {
+				return args, false
+			}
+			args.model = value
+			args.has_model = true
+		case "--api-base":
+			value, ok := option_value(argv, &index, attached, has_attached, argument)
+			if !ok {
+				return args, false
+			}
+			args.api_base = value
+			args.has_api_base = true
+		case "--workdir":
+			value, ok := option_value(argv, &index, attached, has_attached, argument)
+			if !ok {
+				return args, false
+			}
+			args.workdir = value
+			args.has_workdir = true
+		case:
+			if len(argument) > 0 && argument[0] == '-' && argument != "-" {
+				warn(fmt.aprintf("omf: unrecognized argument: {}", argument))
+				return args, false
+			}
+			if args.has_task {
+				warn(fmt.aprintf("omf: unexpected argument: {}", argument))
+				return args, false
+			}
+			args.task = argument
+			args.has_task = true
+		}
+	}
+	return args, true
+}
+
+// --- 运行 ---
+
+run :: proc(argv: []string) -> int {
+	args, parse_ok := parse_args(argv)
+	if !parse_ok {
+		warn(USAGE)
+		return 2
+	}
+	if args.show_help {
+		fmt.println(USAGE)
+		return 0
+	}
+	if args.show_version {
+		fmt.println(VERSION)
+		return 0
+	}
+	cwd, cwd_error := os.get_working_directory(context.temp_allocator)
+	if cwd_error != nil {
+		warn("[omf] cannot read the working directory")
+		return 1
+	}
+	if args.list_skills {
+		target := cwd
+		if args.has_workdir {
+			target = args.workdir
+		}
+		fmt.println(strings.trim_right(describe_skills(target), "\n"))
+		return 0
+	}
+	if args.list_sessions {
+		for session in session_list() {
+			fmt.println(fmt.aprintf("{}  {}  {} turns", session.id, session.cwd, session.turns))
+		}
+		return 0
+	}
+
+	dir := ""
+	have_dir := false
+	if args.has_resume || args.cont {
+		if args.has_resume {
+			found, ok := session_find(args.resume)
+			if !ok {
+				warn(
+					fmt.aprintf(
+						"no single session matches \"{}\" (see --sessions)",
+						args.resume,
+					),
+				)
+				return 2
+			}
+			dir = found
+			have_dir = true
+		} else if found, ok := session_latest(cwd); ok {
+			dir = found
+			have_dir = true
+		} else {
+			warn("no earlier session in this directory; starting a new one")
+		}
+		if have_dir && (args.has_model || args.has_api_base || args.has_workdir) {
+			warn(
+				"model, api_base and workdir apply to new sessions only; the session keeps its own settings",
+			)
+		}
+	}
+
+	// 任务：-p 优先，其次位置参数；"-" 表示从标准输入读。
+	task := args.task
+	has_task := args.has_task
+	if args.has_print_task {
+		task = args.print_task
+		has_task = true
+	}
+	if has_task && strings.trim_space(task) == "-" {
+		task = stdin_read_all()
+	}
+
+	if !have_dir {
+		created, created_ok := session_create(cwd, !has_task)
+		if !created_ok {
+			return 1
+		}
+		dir = created
+		// 命令行覆盖只写进新会话：老会话保留它自己的设置。
+		path := join_path(dir, "config.json")
+		config_object := new_object(11)
+		if value, read_ok := read_json_file(path); read_ok {
+			if existing, is_object := object_of(value); is_object {
+				config_object = existing
+			}
+		}
+		if args.has_model {
+			config_object["model"] = json.String(args.model)
+		}
+		if args.has_api_base {
+			config_object["api_base"] = json.String(args.api_base)
+		}
+		if args.has_workdir {
+			config_object["workdir"] = json.String(args.workdir)
+		}
+		if _, written := write_json_file(path, config_object); !written {
+			warn("[omf] cannot write config.json in", dir)
+			return 1
+		}
+	}
+
+	last_error_path = join_path(dir, ".state", "last_error.txt")
+	agent := agent_new(dir, !has_task)
+	if has_task {
+		task_text := strings.concatenate({task, "\n"})
+		if strings.trim_space(task) == "-" {
+			// 标准输入的内容就是一个减号：原样保存，读回来还是同一个任务。
+			task_text = task
+		}
+		if !write_text(join_path(dir, "task.md"), task_text) {
+			warn("[omf] cannot write task.md in", dir)
+			return 1
+		}
+		agent.renderer = stderr_renderer()
+		// 与 Python 版一样：任务经 task.md 交给 run_headless，续上会话时不再重发。
+		code := run_headless(&agent, "", false)
+		if len(agent.meta.finish_summary) > 0 {
+			if code == 0 {
+				fmt.println(agent.meta.finish_summary)
+			} else {
+				fmt.fprintln(os.stderr, agent.meta.finish_summary)
+			}
+		}
+		return code
+	}
+	return run_interactive(&agent)
+}
+
+// run_interactive 是交互模式：一行一条消息，/开头的命令由本程序处理。
+run_interactive :: proc(agent: ^Agent) -> int {
+	resumed := start(agent)
+	agent.renderer = stdout_renderer()
+	renderer_banner(&agent.renderer, agent, resumed)
+
+	reader: bufio.Reader
+	bufio.reader_init(&reader, os.to_reader(os.stdin))
+	defer bufio.reader_destroy(&reader)
+
+	// 交互模式的循环长度由人决定，这是它本来就要一直转的那种循环。
+	for {
+		fmt.fprint(os.stdout, "> ")
+		line, read_error := bufio.reader_read_string(&reader, '\n')
+		if read_error != nil {
+			if interrupt_pending() {
+				// 在提示符上按 Ctrl-C：清掉这一行，不结束会话。
+				clear_interrupt()
+				fmt.println()
+				continue
+			}
+			fmt.println()
+			return 0
+		}
+		text := strings.trim_space(line)
+		if len(text) == 0 {
+			continue
+		}
+		switch text {
+		case "/quit", "/exit", "/q":
+			return 0
+		case "/help":
+			fmt.println(HELP)
+			continue
+		case "/status":
+			fmt.println(status_line(agent))
+			continue
+		case "/transcript":
+			fmt.println(transcript_path(agent))
+			continue
+		case "/skills":
+			fmt.println(strings.trim_right(describe_skills(agent.cfg.workdir), "\n"))
+			continue
+		}
+		message := text
+		if expanded, ok := expand_skill(agent.cfg.workdir, text); ok {
+			message = expanded
+		}
+		result := submit(agent, message)
+		switch result.status {
+		case STATUS_INTERRUPT:
+			interrupted(agent)
+			clear_interrupt()
+			notify(agent, "[interrupted]")
+		case STATUS_ERROR:
+			agent_observe(agent, Render_Event{kind = .Error, text = result.summary})
+		case:
+			if !is_blank(result.summary) {
+				agent_observe(agent, Render_Event{kind = .Reply, text = result.summary})
+			}
+		}
+	}
+}
+
+main :: proc() {
+	context.assertion_failure_proc = omf_assertion_failure
+	install_interrupt_handler()
+	code := run(os.args[1:])
+	os.exit(code)
+}

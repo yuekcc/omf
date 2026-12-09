@@ -1,0 +1,363 @@
+// 唯一的模型接口：OpenAI Responses API，用 libcurl（Odin 的 vendor:curl）发一个普通 JSON 请求。
+//
+// transcript 保留 API 自己的 item 格式，所以模型在 transcript.json 里看到和改的就是发出去的东西。
+// 不流式、不重试：一个请求一个回复。
+package main
+
+import "base:runtime"
+import c "core:c/libc"
+import "core:encoding/json"
+import "core:fmt"
+import "core:strings"
+import "vendor:curl"
+
+// image_part_name 是提示词里对一张图片的称呼，用来替换 {image_part}。
+IMAGE_PART_NAME :: "an input_image part"
+
+// Api_Error 是接口返回的错误，或者根本没有回复（status 为 0）。
+Api_Error :: struct {
+	status: int,
+	body:   string,
+}
+
+// Tool_Call 是模型要求执行的一次工具调用。
+Tool_Call :: struct {
+	call_id:   string,
+	name:      string,
+	arguments: string,
+}
+
+// Digest 是回复里值得留下的东西：要追加的 item、要执行的调用、给用户看的文字。
+Digest :: struct {
+	items: [dynamic]json.Value,
+	calls: [dynamic]Tool_Call,
+	text:  string,
+}
+
+// --- 构造 item ---
+
+// provider_user 建一条用户消息；图片是已经做好的 input_image part。
+provider_user :: proc(text: string, images: []json.Value) -> json.Value {
+	content := new_array(1 + len(images))
+	append(&content, object_value(new_object_with_text("input_text", text)))
+	for image in images {
+		append(&content, image)
+	}
+	message := new_object(3)
+	message["type"] = json.String("message")
+	message["role"] = json.String("user")
+	message["content"] = array_value(content)
+	return object_value(message)
+}
+
+// provider_note 建一条 developer 消息，用来告诉模型框架层面的事（状态行、被改过的 transcript）。
+provider_note :: proc(text: string) -> json.Value {
+	content := new_array(1)
+	append(&content, object_value(new_object_with_text("input_text", text)))
+	message := new_object(3)
+	message["type"] = json.String("message")
+	message["role"] = json.String("developer")
+	message["content"] = array_value(content)
+	return object_value(message)
+}
+
+// provider_tool_result 把一次工具的结果挂回对应的 call_id。
+provider_tool_result :: proc(call_id: string, output: string) -> json.Value {
+	result := new_object(3)
+	result["type"] = json.String("function_call_output")
+	result["call_id"] = json.String(call_id)
+	result["output"] = json.String(output)
+	return object_value(result)
+}
+
+new_object_with_text :: proc(kind, text: string) -> json.Object {
+	part := new_object(2)
+	part["type"] = json.String(kind)
+	part["text"] = json.String(text)
+	return part
+}
+
+// --- 请求 ---
+
+// provider_sendable 回传输出 item 时去掉 id：store=false 下没有任何东西能引用它们。
+provider_sendable :: proc(items: []json.Value) -> [dynamic]json.Value {
+	out := make([dynamic]json.Value, 0, len(items))
+	for item in items {
+		kind := item_type(item)
+		if kind == "message" || kind == "function_call" {
+			if object, ok := object_of(item); ok {
+				append(&out, object_value(without_key(object, "id")))
+				continue
+			}
+		}
+		append(&out, item)
+	}
+	return out
+}
+
+// Curl_Sink 收集响应体。libcurl 的回调没有 Odin 的 context，所以回调里要用默认 context。
+Curl_Sink :: struct {
+	buffer: [dynamic]u8,
+}
+
+// curl_write_cb 把收到的字节追加到 Curl_Sink。
+curl_write_cb :: proc "c" (buffer: [^]byte, size, count: c.size_t, userdata: rawptr) -> c.size_t {
+	context = runtime.default_context()
+	sink := cast(^Curl_Sink)userdata
+	total := int(size * count)
+	for i in 0 ..< total {
+		append(&sink.buffer, buffer[i])
+	}
+	return c.size_t(total)
+}
+
+// curl_progress_cb 让用户按 Ctrl-C 时能打断一个正在等待的请求。
+curl_progress_cb :: proc "c" (
+	_: rawptr,
+	dl_total: curl.off_t,
+	dl_now: curl.off_t,
+	ul_total: curl.off_t,
+	ul_now: curl.off_t,
+) -> c.int {
+	if interrupt_pending() {
+		return 1 // 非零表示中止传输，libcurl 会返回 CURLE_ABORTED_BY_CALLBACK。
+	}
+	return 0
+}
+
+// provider_call 发一次请求。失败时返回 Api_Error 与 false，调用方负责把它说给用户。
+provider_call :: proc(
+	config: Config,
+	items: []json.Value,
+	tools: json.Array,
+	instructions: string,
+	token: string,
+) -> (json.Value, Api_Error, bool) {
+	sendable := provider_sendable(items)
+	body := new_object(6)
+	body["model"] = json.String(config.model)
+	body["instructions"] = json.String(instructions)
+	body["input"] = array_value(sendable)
+	body["tools"] = json.Value(tools)
+	body["store"] = json.Boolean(false)
+	body["stream"] = json.Boolean(false)
+	payload := json_compact(body)
+	if payload == nil {
+		return nil, Api_Error{0, "the request body could not be encoded as JSON"}, false
+	}
+
+	url := strings.concatenate({strings.trim_right(config.api_base, "/"), "/responses"})
+	url_c := strings.clone_to_cstring(url)
+	content_type := strings.clone_to_cstring("Content-Type: application/json")
+
+	headers: ^curl.slist
+	headers = curl.slist_append(headers, content_type)
+	defer curl.slist_free_all(headers)
+	if token != "" {
+		authorization := fmt.aprintf("Authorization: Bearer {}", token)
+		headers = curl.slist_append(headers, strings.clone_to_cstring(authorization))
+	}
+
+	sink := Curl_Sink {
+		buffer = make([dynamic]u8, 0, 64 * 1024),
+	}
+	handle := curl.easy_init()
+	if handle == nil {
+		return nil, Api_Error{0, "libcurl could not create a handle"}, false
+	}
+	defer curl.easy_cleanup(handle)
+
+	// 请求体必须一直有效到 easy_perform 返回；payload 由本函数持有。
+	curl.easy_setopt(handle, .URL, url_c)
+	curl.easy_setopt(handle, .POST, c.long(1))
+	curl.easy_setopt(handle, .POSTFIELDS, raw_data(payload))
+	curl.easy_setopt(handle, .POSTFIELDSIZE_LARGE, curl.off_t(len(payload)))
+	curl.easy_setopt(handle, .HTTPHEADER, headers)
+	curl.easy_setopt(handle, .WRITEFUNCTION, curl_write_cb)
+	curl.easy_setopt(handle, .WRITEDATA, &sink)
+	curl.easy_setopt(handle, .XFERINFOFUNCTION, curl_progress_cb)
+	curl.easy_setopt(handle, .TIMEOUT_MS, c.long(config.request_timeout_s * 1000))
+	curl.easy_setopt(handle, .FOLLOWLOCATION, c.long(1))
+	curl.easy_setopt(handle, .NOSIGNAL, c.long(1))
+
+	code := curl.easy_perform(handle)
+	if code != .E_OK {
+		if interrupt_pending() {
+			return nil, Api_Error{0, "interrupted"}, false
+		}
+		reason := string(curl.easy_strerror(code))
+		return nil, Api_Error{0, fmt.aprintf("no answer from {}: {}", url, reason)}, false
+	}
+
+	http_code: c.long
+	curl.easy_getinfo(handle, .RESPONSE_CODE, &http_code)
+	raw := repair_utf8(string(sink.buffer[:]))
+	if http_code >= 400 {
+		return nil, Api_Error{int(http_code), raw}, false
+	}
+
+	parsed, parse_error := json.parse_string(raw, .JSON5, true)
+	if parse_error != nil {
+		return nil, Api_Error{200, fmt.aprintf("the reply was not JSON: {}", head_of(raw, 500))}, false
+	}
+	object, is_object := object_of(parsed)
+	if !is_object {
+		return nil, Api_Error{200, "the reply was not a JSON object"}, false
+	}
+	if error_value, has_error := obj_get(object, "error"); has_error {
+		_, is_null := error_value.(json.Null)
+		if !is_null {
+			encoded := json_compact(error_value)
+			return nil, Api_Error{200, string(encoded)}, false
+		}
+	}
+	return parsed, Api_Error{}, true
+}
+
+// head_of 取字符串的前 n 个字节。
+head_of :: proc(text: string, n: int) -> string {
+	if len(text) <= n {
+		return text
+	}
+	return text[:n]
+}
+
+// --- 解析回复 ---
+
+// provider_digest 从一次回复里取出要留下的 item、要执行的调用和助手文字。
+provider_digest :: proc(resp: json.Value) -> Digest {
+	digest := Digest {
+		items = make([dynamic]json.Value, 0, 4),
+		calls = make([dynamic]Tool_Call, 0, 2),
+	}
+	response, ok := object_of(resp)
+	if !ok {
+		return digest
+	}
+	output, has_output := obj_array(response, "output")
+	if !has_output {
+		return digest
+	}
+	builder := strings.builder_make()
+	for element in output {
+		item, is_object := object_of(element)
+		if !is_object {
+			continue
+		}
+		switch obj_string(item, "type") {
+		case "message":
+			message := new_object(3)
+			message["type"] = json.String("message")
+			role := obj_string(item, "role", "assistant")
+			message["role"] = json.String(role)
+			content := obj_array(item, "content") or_else json.Array(nil)
+			message["content"] = json.Value(content)
+			append(&digest.items, object_value(message))
+			for part_value in content {
+				part, is_part_object := object_of(part_value)
+				if !is_part_object {
+					continue
+				}
+				if obj_string(part, "type") == "output_text" {
+					strings.write_string(&builder, obj_string(part, "text", ""))
+				}
+			}
+		case "function_call":
+			call := new_object(5)
+			call["type"] = json.String("function_call")
+			call["id"] = obj_value(item, "id")
+			call_id := obj_string(item, "call_id", "")
+			call["call_id"] = json.String(call_id)
+			call["name"] = obj_value(item, "name")
+			arguments := obj_string(item, "arguments", "{}")
+			call["arguments"] = json.String(arguments)
+			append(&digest.items, object_value(call))
+			append(
+				&digest.calls,
+				Tool_Call {
+					call_id = call_id,
+					name = obj_string(item, "name", ""),
+					arguments = arguments,
+				},
+			)
+		}
+	}
+	digest.text = strings.to_string(builder)
+	return digest
+}
+
+// provider_open_calls 找出还没有结果的调用：进程被打断时它们需要补一个错误结果。
+provider_open_calls :: proc(items: []json.Value) -> [dynamic]string {
+	answered := make(map[string]bool, 8)
+	for item in items {
+		if item_type(item) != "function_call_output" {
+			continue
+		}
+		if object, ok := object_of(item); ok {
+			answered[obj_string(object, "call_id", "")] = true
+		}
+	}
+	open := make([dynamic]string, 0, 2)
+	for item in items {
+		if item_type(item) != "function_call" {
+			continue
+		}
+		object, ok := object_of(item)
+		if !ok {
+			continue
+		}
+		call_id := obj_string(object, "call_id", "")
+		if !answered[call_id] {
+			append(&open, call_id)
+		}
+	}
+	return open
+}
+
+// provider_pair_calls 给每个没有结果的调用就地补一条错误结果，让下一次请求是合法的。
+// 返回值是补了多少个。
+provider_pair_calls :: proc(items: ^[dynamic]json.Value, text: string) -> int {
+	have := make(map[string]bool, 8)
+	for item in items^ {
+		if item_type(item) == "function_call_output" {
+			if object, ok := object_of(item); ok {
+				have[obj_string(object, "call_id", "")] = true
+			}
+		}
+	}
+	out := make([dynamic]json.Value, 0, len(items^) + 4)
+	pending := make([dynamic]string, 0, 2)
+	added := 0
+	// 末尾多一个空 item，好让最后一段待补的调用也能被收尾。
+	for index in 0 ..= len(items^) {
+		at_end := index == len(items^)
+		if len(pending) > 0 {
+			kind := ""
+			if !at_end {
+				kind = item_type(items^[index])
+			}
+			if at_end || (kind != "function_call" && kind != "function_call_output") {
+				for call_id in pending {
+					append(&out, provider_tool_result(call_id, text))
+					added += 1
+				}
+				clear(&pending)
+			}
+		}
+		if at_end {
+			break
+		}
+		item := items^[index]
+		append(&out, item)
+		if item_type(item) == "function_call" {
+			if object, ok := object_of(item); ok {
+				call_id := obj_string(object, "call_id", "")
+				if !have[call_id] {
+					append(&pending, call_id)
+				}
+			}
+		}
+	}
+	items^ = out
+	return added
+}

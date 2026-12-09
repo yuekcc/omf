@@ -1,0 +1,274 @@
+// 几个不依赖网络和终端的小测试：跑 `odin test omf`。
+package main
+
+import "core:encoding/json"
+import "core:os"
+import "core:fmt"
+import "core:strings"
+import "core:testing"
+
+// 目标：provider_digest 从一次回复里取出 item、调用和助手文字。
+// 方法：喂一段 Responses API 形状的 JSON，检查三样东西。
+@(test)
+test_provider_digest :: proc(t: ^testing.T) {
+	response := `{
+		"status": "completed",
+		"output": [
+			{"type": "message", "role": "assistant", "content": [
+				{"type": "output_text", "text": "running it"}
+			]},
+			{"type": "function_call", "id": "fc_1", "call_id": "call_1",
+			 "name": "bash", "arguments": "{\"command\": \"ls\"}"}
+		]
+	}`
+	value, parse_error := json.parse_string(response, .JSON5, true)
+	testing.expect_value(t, parse_error, json.Error.None)
+	digest := provider_digest(value)
+	testing.expect_value(t, len(digest.items), 2)
+	testing.expect_value(t, len(digest.calls), 1)
+	testing.expect_value(t, digest.calls[0].name, "bash")
+	testing.expect_value(t, digest.calls[0].call_id, "call_1")
+	testing.expect_value(t, digest.text, "running it")
+}
+
+// 目标：被打断留下的空调用会被补上一条错误结果；靠后的空调用也补得上。
+// 方法：构造 call、call、output 三条 item，检查补出来的是两条、位置正确。
+@(test)
+test_provider_pair_calls :: proc(t: ^testing.T) {
+	items := make([dynamic]json.Value, 0, 4)
+	append(&items, provider_call_item("call_a"))
+	append(&items, provider_call_item("call_b"))
+	append(&items, provider_tool_result("call_b", "ok"))
+	append(&items, provider_note("next"))
+	added := provider_pair_calls(&items, NO_RESULT)
+	testing.expect_value(t, added, 1)
+	testing.expect_value(t, len(items), 5)
+	// 补出来的结果跟在"这一段调用"后面，也就是紧挨着 call_a。
+	testing.expect_value(t, item_type(items[3]), "function_call_output")
+}
+
+// bytes_of 把一个字符串常量当成字节切片用，Parse 层的入口要的是 []byte。
+bytes_of :: proc(text: string) -> []byte {
+	return transmute([]byte)text
+}
+
+provider_call_item :: proc(call_id: string) -> json.Value {
+	call := new_object(5)
+	call["type"] = json.String("function_call")
+	call["id"] = json.String(fmt.aprintf("fc_{}", call_id))
+	call["call_id"] = json.String(call_id)
+	call["name"] = json.String("bash")
+	call["arguments"] = json.String("{}")
+	return object_value(call)
+}
+
+// 目标：front_matter 只读两条 --- 之间的 name/description，值可以带引号、可以续行。
+@(test)
+test_front_matter :: proc(t: ^testing.T) {
+	meta := front_matter(
+		"---\nname: my-skill\ndescription: >\n" +
+			"  a long\n  description\n" +
+			"disable-model-invocation: true\n---\nbody\n",
+	)
+	testing.expect_value(t, meta["name"], "my-skill")
+	testing.expect_value(t, meta["description"], "a long description")
+	testing.expect_value(t, meta["disable-model-invocation"], "true")
+	testing.expect(t, !model_invocation_allowed(meta["disable-model-invocation"]))
+	testing.expect(t, model_invocation_allowed(""))
+	testing.expect_value(t, len(front_matter("no front matter here")), 0)
+}
+
+// 目标：collect_candidates 认得引号里的、括号后面的、带转义空格的图片路径。
+@(test)
+test_image_candidates :: proc(t: ^testing.T) {
+	candidates := collect_candidates(`看看 'my shot.png' 里的报错。`)
+	testing.expect_value(t, len(candidates), 1)
+	testing.expect_value(t, candidates[0].raw, "my shot.png")
+
+	candidates = collect_candidates("look at /tmp/a.jpg, please")
+	testing.expect_value(t, len(candidates), 1)
+	testing.expect_value(t, candidates[0].raw, "/tmp/a.jpg")
+
+	candidates = collect_candidates(`open "b.webp"`)
+	testing.expect_value(t, len(candidates), 1)
+	testing.expect_value(t, candidates[0].shell_escaped, false)
+
+	candidates = collect_candidates("看看 test.png 里的图")
+	testing.expect_value(t, len(candidates), 1)
+	testing.expect_value(t, candidates[0].raw, "test.png")
+
+	// 不是图片结尾的词不算；"note.png.bak" 会被切成 "note.png"（点号是结束符）。
+	testing.expect_value(t, len(collect_candidates("just a.txt and words")), 0)
+	candidates = collect_candidates("note.png.bak")
+	testing.expect_value(t, len(candidates), 1)
+	testing.expect_value(t, candidates[0].raw, "note.png")
+}
+
+// 目标：truncate_middle 保留头尾，并在中间说明省略了多少字符、完整输出在哪。
+@(test)
+test_truncate_middle :: proc(t: ^testing.T) {
+	long := strings.repeat("x", 100)
+	short := truncate_middle(long, 20, "/tmp/full.txt")
+	testing.expect(t, strings.has_prefix(short, "xxxxxxxxxx"))
+	testing.expect(t, strings.contains(short, "80 chars omitted"))
+	testing.expect_value(t, truncate_middle("abc", 20, "/tmp/full.txt"), "abc")
+}
+
+// 目标：meta 写出去再读回来还是同一份数据；max_turns 为 null 表示不限。
+@(test)
+test_config_roundtrip :: proc(t: ^testing.T) {
+	config := default_config("/tmp/work", false)
+	testing.expect_value(t, config.max_turns, 50)
+	object := config_to_json(config)
+	object["max_turns"] = json_null()
+	back := config_from_json(object, "/tmp/home")
+	testing.expect_value(t, back.max_turns, 0)
+	testing.expect_value(t, back.workdir, "/tmp/work")
+	testing.expect_value(t, back.model, config.model)
+}
+
+// 目标：format_commas 与 zero_pad 的输出和 Python 的格式化一致。
+@(test)
+test_format_helpers :: proc(t: ^testing.T) {
+	testing.expect_value(t, format_commas(0), "0")
+	testing.expect_value(t, format_commas(999), "999")
+	testing.expect_value(t, format_commas(1000), "1,000")
+	testing.expect_value(t, format_commas(-1234567), "-1,234,567")
+	testing.expect_value(t, zero_pad(7, 3), "007")
+	testing.expect_value(t, zero_pad(1234, 3), "1234")
+}
+
+// 目标：parse_transcript 接受 {"items": [...]} 和裸数组，拒绝别的东西。
+@(test)
+test_parse_transcript :: proc(t: ^testing.T) {
+	ok, items, _ := parse_transcript(bytes_of(`{"items": [{"type": "message"}]}`))
+	testing.expect(t, ok)
+	testing.expect_value(t, len(items), 1)
+	ok, items, _ = parse_transcript(bytes_of(`[{"type": "message"}, {"type": "note"}]`))
+	testing.expect(t, ok)
+	testing.expect_value(t, len(items), 2)
+	ok, _, _ = parse_transcript(bytes_of(`{"items": [1, 2]}`))
+	testing.expect(t, !ok)
+	ok, _, _ = parse_transcript(bytes_of(`not json`))
+	testing.expect(t, !ok)
+}
+
+// 目标：invalid_arguments 挡住缺参数和类型不对的调用，放行合法的。
+@(test)
+test_invalid_arguments :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		args:    string,
+		invalid: bool,
+	}{
+		{`{"command": "ls"}`, false},
+		{`{"command": "ls", "timeout_s": 5}`, false},
+		{`{"command": "ls", "timeout_s": "5"}`, false},
+		{`{"command": "ls", "timeout_s": "5s"}`, true},
+		{`{"timeout_s": 5}`, true},
+		{`{"command": 5}`, true},
+		{`"not an object"`, true},
+	}
+	for item in cases {
+		value, parse_error := json.parse_string(item.args, .JSON5, true)
+		testing.expect_value(t, parse_error, json.Error.None)
+		_, invalid := invalid_arguments("bash", value)
+		testing.expect_value(t, invalid, item.invalid)
+	}
+}
+
+// 目标：repair_utf8 把非法字节换成替换字符，合法文本原样返回。
+@(test)
+test_repair_utf8 :: proc(t: ^testing.T) {
+	testing.expect_value(t, repair_utf8("plain"), "plain")
+	builder := strings.builder_make()
+	strings.write_byte(&builder, 'a')
+	strings.write_byte(&builder, 0xff)
+	strings.write_byte(&builder, 'b')
+	broken := strings.to_string(builder)
+	fixed := repair_utf8(broken)
+	testing.expect(t, strings.contains(fixed, "a"))
+	testing.expect(t, strings.contains(fixed, "b"))
+	testing.expect_value(t, len(fixed), 5) // "a" + U+FFFD(3 字节) + "b"
+}
+
+// 目标：一个真会话目录里，被改过的 transcript.json 会在下一轮请求前被采纳，
+// 而且本轮新加的 item 会接在被采纳的 item 之后。
+// 方法：建一个临时会话，写两条 item，再手改文件成一条并加一条，调用后检查结果。
+@(test)
+test_transcript_edit_adoption :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-test-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	agent := agent_new(home, true)
+	defer delete(agent.notes)
+	agent.cfg = default_config(home, true)
+	append(&agent.items, provider_note("first"))
+	testing.expect(t, save_transcript(&agent, true))
+
+	// 人在这一轮里改文件：只留一条，再加一条自己的。
+	edited := new_object(1)
+	modified := new_array(2)
+	append(&modified, provider_note("kept"))
+	append(&modified, provider_user("added by hand", nil))
+	edited["items"] = array_value(modified)
+	_, written := write_json_file(transcript_path(&agent), edited)
+	testing.expect(t, written)
+
+	// 本轮本来还多了这一条，采纳编辑后应当接在最后。
+	append(&agent.items, provider_note("from this turn"))
+	load_transcript_if_edited(&agent)
+
+	testing.expect_value(t, len(agent.items), 3)
+	first, _ := object_of(agent.items[0])
+	testing.expect_value(t, obj_string(first, "role", ""), "developer")
+	testing.expect_value(t, agent.meta.transcript_edits, i64(1))
+	last, _ := object_of(agent.items[2])
+	testing.expect_value(t, obj_string(last, "role", ""), "developer")
+}
+
+// 目标：config.json 里的坏值不会让 agent 卡住（bash 超时有下限）。
+@(test)
+test_config_rejects_bad_timeout :: proc(t: ^testing.T) {
+	object := config_to_json(default_config("/tmp", false))
+	object["bash_timeout_s"] = json.Integer(0)
+	object["request_timeout_s"] = json.Integer(-5)
+	config := config_from_json(object, "/tmp")
+	testing.expect_value(t, config.bash_timeout_s, 120)
+	testing.expect_value(t, config.request_timeout_s, 600)
+}
+
+// 目标：Ctrl-C 的处理程序把标志置上，主循环看得到。
+// 方法：直接调用处理程序（它只做一次原子写），再清掉。
+@(test)
+test_interrupt_flag :: proc(t: ^testing.T) {
+	clear_interrupt()
+	testing.expect(t, !interrupt_pending())
+	on_sigint(0)
+	testing.expect(t, interrupt_pending())
+	clear_interrupt()
+	testing.expect(t, !interrupt_pending())
+}
+
+// 目标：被打断的回合会给空着的调用补一条结果，transcript 仍然合法，状态回到 idle。
+// 方法：建临时会话，留下一个没有结果的 call，调用 interrupted() 后检查。
+@(test)
+test_interrupted_repairs_transcript :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-test-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	agent := agent_new(home, true)
+	defer delete(agent.notes)
+	agent.cfg = default_config(home, true)
+	append(&agent.items, provider_call_item("call_z"))
+	interrupted(&agent)
+
+	testing.expect_value(t, len(agent.items), 2)
+	testing.expect_value(t, item_type(agent.items[1]), "function_call_output")
+	result, _ := object_of(agent.items[1])
+	testing.expect_value(t, obj_string(result, "output", ""), INTERRUPTED_RESULT)
+	testing.expect_value(t, agent.meta.status, STATUS_IDLE)
+}
