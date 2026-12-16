@@ -21,7 +21,9 @@ odin build omf -out:omf.exe        # 也可以 -o:speed / -debug
 ```
 
 默认连本地端点 `http://127.0.0.1:8788/v1`，api_key 默认 `sk-1234`。
-`api_key_env`（默认 `OPENAI_API_KEY`）指向的环境变量优先。Windows 下需要有 bash（Git Bash / WSL）。
+`api_key_env`（默认 `OPENAI_API_KEY`）指向的环境变量优先。
+Windows 下默认用 `C:\Program Files\Git\bin\bash.exe` 来执行命令（存在就用），
+否则退回 PATH 里的 `bash` / `sh`。
 任务写 `-` 表示从标准输入读。
 
 测试（测试会故意不释放内存，所以关掉泄漏统计）：

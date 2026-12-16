@@ -130,6 +130,23 @@ timeout_from :: proc(args: json.Object, fallback: int) -> (seconds: int, ok: boo
 	return 0, false
 }
 
+// WINDOWS_GIT_BASH 是 Windows 上默认用的 bash：Git for Windows 自带的那个。
+// 用绝对路径走它，免得 PATH 里先碰到 System32 下的 WSL bash（路径语义不一样）。
+WINDOWS_GIT_BASH :: `C:\Program Files\Git\bin\bash.exe`
+
+// shell_candidates 按顺序列出执行命令要试的 shell。
+// Windows 上 Git Bash 在就用它，否则退回 PATH 里的 bash / sh。
+shell_candidates :: proc() -> []string {
+	shells := make([dynamic]string, 0, 3)
+	when ODIN_OS == .Windows {
+		if file_exists(WINDOWS_GIT_BASH) {
+			append(&shells, WINDOWS_GIT_BASH)
+		}
+	}
+	append(&shells, "bash", "sh")
+	return shells[:]
+}
+
 // shell_start 起一个 `bash -lc 命令`，输出写进 output_file。
 shell_start :: proc(
 	shell, command, working_dir: string,
@@ -224,13 +241,19 @@ run_bash :: proc(
 	// 文件头就是 transcript 里会被去掉的那一行；先写下来，读的时候按长度切掉。
 	os.write_string(output_file, strings.concatenate({"$ ", command, "\n"}))
 	started_at := now_unix()
-	process, start_error := shell_start("bash", command, working_dir, output_file)
-	if start_error != nil {
-		process, start_error = shell_start("sh", command, working_dir, output_file)
-		if start_error != nil {
-			os.close(output_file)
-			return "bash: no bash or sh found on this machine", false
+	process: os.Process
+	started := false
+	for shell in shell_candidates() {
+		start_error: os.Error
+		process, start_error = shell_start(shell, command, working_dir, output_file)
+		if start_error == nil {
+			started = true
+			break
 		}
+	}
+	if !started {
+		os.close(output_file)
+		return "bash: no bash or sh found on this machine", false
 	}
 
 	state: os.Process_State
