@@ -1,6 +1,7 @@
 """Session directories: a conversation is a folder, so it can be inspected and resumed."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -10,11 +11,25 @@ from typing import Any
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROMPT_FILE = PACKAGE_DIR / "prompt.md"
+_PRIVATE_HOMES: set[str] = set()
 
 
 def home() -> Path:
-    """Where sessions live: $MINI_FREEHAND_HOME, else ~/.freehand-mini."""
-    return Path(os.environ.get("MINI_FREEHAND_HOME") or (Path.home() / ".freehand-mini"))
+    """Where sessions live: $MINI_FREEHAND_HOME (default ~/.freehand-mini), private to its owner (0700).
+
+    Sessions and logs are plain text; the directory is what keeps other local accounts out. A home left wider by
+    an earlier version is tightened the first time this process uses it."""
+    path = Path(os.environ.get("MINI_FREEHAND_HOME") or (Path.home() / ".freehand-mini"))
+    key = str(path)
+    if key not in _PRIVATE_HOMES:
+        _PRIVATE_HOMES.add(key)
+        with contextlib.suppress(OSError):
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # os.getuid is absent on Windows, where chmod modes are advisory anyway.
+            getuid = getattr(os, "getuid", None)
+            if path.stat().st_mode & 0o077 and (getuid is None or path.stat().st_uid == getuid()):
+                path.chmod(0o700)
+    return path
 
 
 def sessions_dir() -> Path:

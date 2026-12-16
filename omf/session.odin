@@ -119,23 +119,48 @@ config_to_json :: proc(config: Config) -> json.Object {
 	return object
 }
 
-// session_home 是会话根目录：$MINI_FREEHAND_HOME，否则 ~/.freehand-mini。
+// HOME_PERMISSIONS 是会话根目录的权限：只有自己可读写进入。
+HOME_PERMISSIONS :: os.Permissions{.Execute_User, .Write_User, .Read_User}
+
+// ensure_private_home 建好会话根目录并只留给自己访问（0700）。
+// 会话和日志都是纯文本；挡住其他本机账号的是目录权限。旧版本留下的宽松目录第一次用到时收紧。
+ensure_private_home :: proc(path: string) {
+	if !os.is_directory(path) {
+		_ = os.make_directory_all(path, HOME_PERMISSIONS)
+	}
+	info, stat_error := os.stat(path, context.temp_allocator)
+	if stat_error != nil {
+		return
+	}
+	// Windows 上 chmod 的权限位只是参考，对应 Python 里 getuid 为 None 的情况。
+	if (transmute(u32)info.mode & 0o077) != 0 && home_owned_by_user(path) {
+		_ = os.change_mode(path, HOME_PERMISSIONS)
+	}
+}
+
+// session_home 是会话根目录：$MINI_FREEHAND_HOME（默认 ~/.freehand-mini），只对自己开放（0700）。
 session_home :: proc() -> string {
+	path: string
 	from_env := os.get_env(HOME_ENV, context.temp_allocator)
 	if from_env != "" {
-		return absolute_path(strings.clone(from_env))
-	}
-	home, err := os.user_home_dir(context.temp_allocator)
-	if err != nil {
-		// 没有 home 目录时退回到当前目录，至少让程序还能跑起来。
-		warn("[omf] no home directory; sessions go to the working directory")
-		working, workdir_err := os.get_working_directory(context.temp_allocator)
-		if workdir_err != nil {
-			return HOME_DIR_NAME
+		path = absolute_path(strings.clone(from_env))
+	} else {
+		home, err := os.user_home_dir(context.temp_allocator)
+		if err != nil {
+			// 没有 home 目录时退回到当前目录，至少让程序还能跑起来。
+			warn("[omf] no home directory; sessions go to the working directory")
+			working, workdir_err := os.get_working_directory(context.temp_allocator)
+			if workdir_err != nil {
+				path = HOME_DIR_NAME
+			} else {
+				path = join_path(working, HOME_DIR_NAME)
+			}
+		} else {
+			path = join_path(home, HOME_DIR_NAME)
 		}
-		return join_path(working, HOME_DIR_NAME)
 	}
-	return join_path(home, HOME_DIR_NAME)
+	ensure_private_home(path)
+	return path
 }
 
 // sessions_root 是所有会话目录的父目录。
