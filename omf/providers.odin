@@ -214,12 +214,12 @@ provider_call :: proc(
 	return parsed, Api_Error{}, true
 }
 
-// head_of 取字符串的前 n 个字节。
+// head_of 取字符串的前 n 个字节，但不切在 UTF-8 字符中间。
 head_of :: proc(text: string, n: int) -> string {
 	if len(text) <= n {
 		return text
 	}
-	return text[:n]
+	return text[:utf8_cut_end(text, n)]
 }
 
 // --- 解析回复 ---

@@ -171,7 +171,7 @@ read_skill :: proc(root: string, entry_name: string) -> (Skill, bool) {
 		return {}, false
 	}
 	if len(text) > SKILL_TEXT_LIMIT {
-		text = text[:SKILL_TEXT_LIMIT]
+		text = text[:utf8_cut_end(text, SKILL_TEXT_LIMIT)]
 	}
 	meta := front_matter(text)
 	name := meta["name"]
@@ -180,7 +180,7 @@ read_skill :: proc(root: string, entry_name: string) -> (Skill, bool) {
 	}
 	description := collapse_spaces(meta["description"])
 	if len(description) > DESCRIPTION_LIMIT {
-		description = description[:DESCRIPTION_LIMIT]
+		description = description[:utf8_cut_end(description, DESCRIPTION_LIMIT)]
 	}
 	return Skill {
 			name = name,

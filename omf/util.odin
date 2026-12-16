@@ -228,19 +228,56 @@ stdin_read_all :: proc() -> string {
 	return repair_utf8(string(data))
 }
 
+// utf8_continuation 报告这个字节是不是 UTF-8 字符的续字节（10xxxxxx）。
+utf8_continuation :: proc(b: byte) -> bool {
+	return b & 0xc0 == 0x80
+}
+
+// utf8_cut_end 把结尾切点收回到字符开头：不会把一个 UTF-8 字符切成两半。
+utf8_cut_end :: proc(text: string, index: int) -> int {
+	if index >= len(text) {
+		return len(text)
+	}
+	if index < 0 {
+		return 0
+	}
+	i := index
+	for i > 0 && utf8_continuation(text[i]) {
+		i -= 1
+	}
+	return i
+}
+
+// utf8_cut_start 把开头切点移到下一个字符开头。
+utf8_cut_start :: proc(text: string, index: int) -> int {
+	if index < 0 {
+		return 0
+	}
+	if index >= len(text) {
+		return len(text)
+	}
+	i := index
+	for i < len(text) && utf8_continuation(text[i]) {
+		i += 1
+	}
+	return i
+}
+
 // truncate_middle 保留长文本的头和尾，中间换成一句说明；完整内容留在磁盘上。
 truncate_middle :: proc(text: string, limit: int, full_path: string) -> string {
 	if limit <= 0 || len(text) <= limit {
 		return text
 	}
 	half := limit / 2
+	head_end := utf8_cut_end(text, half)
+	tail_start := utf8_cut_start(text, len(text) - (limit - half))
 	note := fmt.aprintf(
 		"\n…[{} chars omitted; full output: {}]…\n",
-		len(text) - limit,
+		tail_start - head_end,
 		full_path,
 	)
-	head := text[:half]
-	tail := text[len(text) - (limit - half):]
+	head := text[:head_end]
+	tail := text[tail_start:]
 	return strings.concatenate({head, note, tail})
 }
 

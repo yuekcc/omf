@@ -112,6 +112,11 @@ test_truncate_middle :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_prefix(short, "xxxxxxxxxx"))
 	testing.expect(t, strings.contains(short, "80 chars omitted"))
 	testing.expect_value(t, truncate_middle("abc", 20, "/tmp/full.txt"), "abc")
+	// 中文：切点落在 3 字节字符中间时退到字符开头。
+	chinese := strings.repeat("中", 10)
+	cut := truncate_middle(chinese, 10, "/tmp/full.txt")
+	testing.expect(t, strings.has_prefix(cut, "中"))
+	testing.expect(t, strings.contains(cut, "24 chars omitted"))
 }
 
 // 目标：meta 写出去再读回来还是同一份数据；max_turns 为 null 表示不限。
