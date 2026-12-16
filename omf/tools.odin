@@ -1,8 +1,8 @@
 // 工具集：一个 bash 调用，在会话的 workdir 里跑一条命令。
 //
 // 输出直接写进 log/outputs/t{轮次}_c{序号}.txt，transcript 里只放大头和大尾；
-// 命令超时会被杀掉。POSIX 上杀掉的是整个进程组（os 的 process_kill），
-// Windows 上只能杀 shell，子进程可能残留 —— 与 freehand-mini 的限制一样。
+// 命令超时会被杀掉。杀的是 shell 本身（os 的 process_kill），子进程可能残留；
+// 与 freehand-mini 文档里的限制一样。
 package main
 
 import "core:encoding/json"
@@ -13,7 +13,7 @@ import "core:strings"
 import "core:time"
 
 // BASH_DESCRIPTION 是 bash 工具给模型的说明。
-BASH_DESCRIPTION :: "Run a bash command (bash -lc) in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 & then read LOG later."
+BASH_DESCRIPTION :: "Run a bash command (bash -lc) in the workdir from config.json. Returns combined stdout+stderr and the exit code; the shell is killed after timeout_s seconds (default from config.json), so child processes it started may keep running. For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 & then read LOG later."
 
 // BASH_PARAMETERS 是 bash 工具参数的 JSON Schema，原样写进 system prompt 的 Tools 段。
 BASH_PARAMETERS :: `{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer","description":"seconds before the command is killed"}},"required":["command"],"additionalProperties":false}`
@@ -80,6 +80,9 @@ invalid_arguments :: proc(name: string, args: json.Value) -> (reason: string, in
 		), true
 	}
 	if timeout, present := obj_get(object, "timeout_s"); present {
+		if _, is_null := timeout.(json.Null); is_null {
+			return "", false
+		}
 		_, is_number := float_of(timeout)
 		if !is_number {
 			if text, is_text := string_of(timeout); is_text && all_digits(strings.trim_space(text)) {

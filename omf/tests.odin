@@ -172,6 +172,7 @@ test_invalid_arguments :: proc(t: ^testing.T) {
 		{`{"command": "ls"}`, false},
 		{`{"command": "ls", "timeout_s": 5}`, false},
 		{`{"command": "ls", "timeout_s": "5"}`, false},
+		{`{"command": "ls", "timeout_s": null}`, false},
 		{`{"command": "ls", "timeout_s": "5s"}`, true},
 		{`{"timeout_s": 5}`, true},
 		{`{"command": 5}`, true},
@@ -183,6 +184,12 @@ test_invalid_arguments :: proc(t: ^testing.T) {
 		_, invalid := invalid_arguments("bash", value)
 		testing.expect_value(t, invalid, item.invalid)
 	}
+	value, parse_error := json.parse_string(`{"command": "ls", "timeout_s": null}`, .JSON5, true)
+	testing.expect_value(t, parse_error, json.Error.None)
+	object, _ := object_of(value)
+	seconds, ok := timeout_from(object, 42)
+	testing.expect(t, ok)
+	testing.expect_value(t, seconds, 42)
 }
 
 // 目标：repair_utf8 把非法字节换成替换字符，合法文本原样返回。
