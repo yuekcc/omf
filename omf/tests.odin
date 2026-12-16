@@ -300,6 +300,48 @@ test_render_clean :: proc(t: ^testing.T) {
 	testing.expect_value(t, clean("\x1b[12"), "[12")
 }
 
+// 目标：按 id 前缀找会话要求唯一匹配，session_latest 按 cwd 找最近会话。
+@(test)
+test_session_selection :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	root := join_path(temp, fmt.aprintf("sessions-{}", random_suffix(8)))
+	defer os.remove_all(root)
+	id1 := "20260101-000000-aaa111"
+	id2 := "20260101-000000-aaa222"
+	d1 := join_path(root, id1)
+	d2 := join_path(root, id2)
+	make_dirs(d1)
+	make_dirs(d2)
+	cwd1 := join_path(temp, fmt.aprintf("cwd1-{}", random_suffix(6)))
+	cwd2 := join_path(temp, fmt.aprintf("cwd2-{}", random_suffix(6)))
+	defer os.remove_all(cwd1)
+	defer os.remove_all(cwd2)
+	make_dirs(cwd1)
+	make_dirs(cwd2)
+
+	one := new_object(2)
+	one["id"] = json.String(id1)
+	one["cwd"] = json.String(absolute_path(cwd1))
+	_, ok1 := write_json_file(join_path(d1, "session.json"), one)
+	two := new_object(2)
+	two["id"] = json.String(id2)
+	two["cwd"] = json.String(absolute_path(cwd2))
+	_, ok2 := write_json_file(join_path(d2, "session.json"), two)
+	testing.expect(t, ok1 && ok2)
+
+	_, ambiguous := session_find_in(root, "20260101-000000-aaa")
+	testing.expect(t, !ambiguous)
+	found, unique := session_find_in(root, "20260101-000000-aaa1")
+	testing.expect(t, unique)
+	testing.expect(t, equal_path(found, d1))
+	latest, has_latest := session_latest_in(root, cwd1)
+	testing.expect(t, has_latest)
+	testing.expect(t, equal_path(latest, d1))
+	_, none := session_latest_in(root, temp)
+	testing.expect(t, !none)
+}
+
 // 目标：仓库根就是 cwd（或不在 git 仓库里）时，project_files 不会走到仓库外面。
 @(test)
 test_project_files_stops_at_repo_root :: proc(t: ^testing.T) {

@@ -258,7 +258,11 @@ session_info :: proc(path: string) -> Session_Info {
 
 // session_list 列出全部会话，新的在前（目录名以时间开头）。
 session_list :: proc() -> []Session_Info {
-	root := sessions_root()
+	return session_list_in(sessions_root())
+}
+
+// session_list_in 列出 root 下的全部会话，新的在前。
+session_list_in :: proc(root: string) -> []Session_Info {
 	if !dir_exists(root) {
 		return nil
 	}
@@ -283,8 +287,13 @@ session_list :: proc() -> []Session_Info {
 
 // session_latest 找出在本目录启动的最近一个会话。
 session_latest :: proc(cwd: string) -> (string, bool) {
+	return session_latest_in(sessions_root(), cwd)
+}
+
+// session_latest_in 在 root 下找出在 cwd 启动的最近一个会话。
+session_latest_in :: proc(root: string, cwd: string) -> (string, bool) {
 	target := absolute_path(cwd)
-	for session in session_list() {
+	for session in session_list_in(root) {
 		if session.cwd != "" && equal_path(absolute_path(session.cwd), target) {
 			return session.path, true
 		}
@@ -294,9 +303,14 @@ session_latest :: proc(cwd: string) -> (string, bool) {
 
 // session_find 按 id 前缀找会话；只有一个匹配时才算找到。
 session_find :: proc(prefix: string) -> (string, bool) {
+	return session_find_in(sessions_root(), prefix)
+}
+
+// session_find_in 在 root 下按 id 前缀找会话；只有一个匹配时才算找到。
+session_find_in :: proc(root: string, prefix: string) -> (string, bool) {
 	found := ""
 	count := 0
-	for session in session_list() {
+	for session in session_list_in(root) {
 		if strings.has_prefix(session.id, prefix) {
 			found = session.path
 			count += 1
