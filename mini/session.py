@@ -39,8 +39,7 @@ def sessions_dir() -> Path:
 def default_config(cwd: Path, *, interactive: bool = False) -> dict[str, Any]:
     return {
         "model": "gpt-6-astra",
-        "api_base": "http://127.0.0.1:8788/v1",
-        "api_key": "sk-1234",
+        "api_base": "https://api.openai.com/v1",
         "api_key_env": "OPENAI_API_KEY",
         "workdir": str(cwd),
         "bash_timeout_s": 120,

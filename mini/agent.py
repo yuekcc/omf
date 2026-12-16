@@ -169,9 +169,7 @@ class Agent:
     # ---- model ----------------------------------------------------------------------------------------------- #
     def credentials(self) -> str | None:
         env = str(self.cfg.get("api_key_env") or "")
-        if env and os.environ.get(env):
-            return os.environ[env]
-        return str(self.cfg.get("api_key") or "") or None
+        return os.environ.get(env) if env else None
 
     def call_model(self, *, items: list[dict[str, Any]] | None = None,
                    instructions: str | None = None) -> dict[str, Any]:

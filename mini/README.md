@@ -8,6 +8,7 @@
 在仓库根目录（`mini` 的父目录）：
 
 ```bash
+export OPENAI_API_KEY=sk-...
 python -m mini                                  # 交互模式
 python -m mini -p "列出当前目录的文件"            # 单次任务，最终回复打到 stdout
 python -m mini --sessions                       # 列出会话
@@ -15,8 +16,6 @@ python -m mini --skills                         # 列出本目录会被告知的
 python -m mini -c                               # 继续本目录最近的会话
 python -m mini --resume <会话 id 前缀> -p "继续"
 ```
-
-默认连本地端点 `http://127.0.0.1:8788/v1`，api_key 默认 `sk-1234`。若设置了 `api_key_env` 指向的环境变量（默认 `OPENAI_API_KEY`），则环境变量优先。
 
 新建会话时可用 `--model`、`--api-base`、`--workdir` 覆盖配置。Windows 下必须有 bash（Git Bash/WSL 等）。
 
@@ -27,7 +26,7 @@ python -m mini --resume <会话 id 前缀> -p "继续"
 | 文件 | 作用 |
 | --- | --- |
 | `prompt.md` | 系统提示词，启动时读一次 |
-| `config.json` | 模型、api_base、api_key、workdir、超时等，启动时读一次 |
+| `config.json` | 模型、api_base、workdir、超时等，启动时读一次 |
 | `task.md` | headless 运行的任务 |
 | `transcript.json` | 发给模型的 items，每轮后重写；手动改动会在下一次请求前被采纳 |
 | `log/journal.jsonl` | 每次模型调用、工具调用、中断等事件 |
@@ -69,7 +68,7 @@ python -m mini --resume <会话 id 前缀> -p "继续"
 transcript、崩溃后给缺失的工具结果补错误结果、状态行、headless / 交互两种入口、Ctrl-C 中断、
 skills 清单与 `/名称` 调用、图片作为 `input_image` part。
 
-去掉：多 provider、流式与 WebSocket、ChatGPT 登录与鉴权存储、重试与退避、上下文压缩、
+去掉了：多 provider、流式与 WebSocket、ChatGPT 登录与鉴权存储、重试与退避、上下文压缩、
 hooks/MCP、skill 的斜杠命令别名与内置命令、模型价格与成本、Web/桌面界面、富终端渲染（颜色、spinner、补全、历史）、
 图片落盘与剪贴板粘贴、回复里的 Markdown 图片显示。
 
