@@ -60,7 +60,7 @@ Agent :: struct {
 	prompt:         string,
 	items:          [dynamic]json.Value,
 	notes:          [dynamic]string,
-	fresh:          bool,
+
 	interactive:    bool,
 	transcript_sha: string,
 	saved_len:      int,
@@ -82,7 +82,6 @@ agent_new :: proc(home: string, interactive: bool) -> Agent {
 		log_dir   = join_path(home, "log"),
 		out_dir   = join_path(home, "log", "outputs"),
 		state_dir = join_path(home, ".state"),
-		fresh     = true,
 		interactive = interactive,
 	}
 	for directory in ([?]string{agent.log_dir, agent.out_dir, agent.state_dir}) {
@@ -363,7 +362,8 @@ start :: proc(agent: ^Agent) -> bool {
 	resumed := load_state(agent)
 	load_config(agent)
 	load_prompt(agent)
-	agent.fresh = !resumed
+	// Tools、环境、skills、AGENTS.md 按 ap --print-system-prompt 的形状拼在 system 提示词里。
+	agent.prompt = build_system_prompt(agent.prompt, agent.cfg.workdir)
 	if resumed {
 		repaired := provider_pair_calls(&agent.items, NO_RESULT)
 		if repaired > 0 {
@@ -627,8 +627,7 @@ run_tool_call :: proc(agent: ^Agent, call: Tool_Call, index: int) -> (interrupte
 	return false
 }
 
-// ask 追加一条来自人的消息：会话第一条会带上下文块，消息里点名的图片也一起附上。
-// 只有新会话的第一条消息带上下文块，跟完整版 harness 一致。
+// ask 追加一条来自人的消息，消息里点名的图片也一起附上。
 ask :: proc(agent: ^Agent, text: string) {
 	found, problems := find_images(text, agent.cfg.workdir, agent.cfg.image_max_bytes)
 	for problem in problems {
@@ -641,16 +640,11 @@ ask :: proc(agent: ^Agent, text: string) {
 		}
 		notify(agent, fmt.aprintf("[harness] attached {}", strings.join(paths, ", ")))
 	}
-	context_text := ""
-	if agent.fresh {
-		context_text = context_block(agent.cfg.workdir)
-		agent.fresh = false
-	}
 	parts := make([]json.Value, len(found))
 	for image, index in found {
 		parts[index] = image.part
 	}
-	append(&agent.items, provider_user(strings.concatenate({context_text, text}), parts))
+	append(&agent.items, provider_user(text, parts))
 
 	fields := new_object(2)
 	fields["text"] = json.String(text)

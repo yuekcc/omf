@@ -42,7 +42,7 @@ odin check omf -vet
 | `providers.odin` | Responses API 客户端（libcurl）、item 构造与回复解析、空调用补齐 |
 | `tools.odin` | bash 工具定义与执行、超时、输出截断 |
 | `session.odin` | 会话目录、config.json、`--sessions` / `-c` / `--resume` 的支持 |
-| `skills.odin` | SKILL.md front matter、skills 查找顺序、`<context>` 块、`/名称` 展开 |
+| `skills.odin` | SKILL.md front matter、skills 查找顺序、system 提示词的 `## Environment` / `## Available skills` / memory 节、`/名称` 展开 |
 | `images.odin` | 消息里的图片路径识别、MIME 嗅探、`data:` URL |
 | `render.odin` | 朴素终端输出 |
 | `json_util.odin`, `util.odin` | JSON 与文件、时间、格式化的小工具 |
@@ -80,8 +80,10 @@ odin check omf -vet
 | `<git 根>/.agents/skills/`、`<cwd>/.agents/skills/` | 项目的 |
 | `<git 根>/.freehand-mini/skills/`、`<cwd>/.freehand-mini/skills/` | 项目的，mini / omf 专用 |
 
-会话的第一条消息前面会带一个 `<context>` 块：环境（cwd、os、shell、日期、git 根）、
-`$MINI_FREEHAND_HOME/AGENTS.md`、仓库根到 cwd 的 `AGENTS.md`/`CLAUDE.md`，以及每个 skill 的名字、描述和路径。
+system 提示词（请求里的 `instructions`）末尾按 `ap --print-system-prompt` 的形状拼接：`## Tools`、
+`## Environment`（OS、cwd、当前时间、git 仓库）、`## Available skills`（`<available_skills>`，每个 skill 的
+名字、描述、`<location>`）、`## Global memory (AGENTS.md)`（`~/.agents/AGENTS.md`）和
+`## Project memory (路径)`（仓库根到 cwd 的 `AGENTS.md`/`CLAUDE.md`）。没有内容的节不出现。
 `disable-model-invocation: true` 的 skill 不进这个块，但人仍然可以用 `/名称` 调用。
 
 交互模式里 `/名称 参数` 发出的是一条「读这个 skill 的文件并照做」的请求。`--skills` 列出找到的 skill 和查找目录。
@@ -104,6 +106,9 @@ skills 清单与 `/名称` 调用、图片作为 `input_image` part、会话目�
 
 实现上的差别：
 
+- **system 提示词分节**：`## Tools`、`## Environment`、`## Available skills`、memory 按
+  `ap --print-system-prompt` 的输出形状拼在 `instructions` 里；Python 版把环境/AGENTS.md/skills 的
+  `<context>` 块放在第一条用户消息前面，且只读 `$MINI_FREEHAND_HOME/AGENTS.md`。
 - **HTTP**：`vendor:curl`（libcurl 8.x，Windows 上链接 vendor 里自带的静态库），不额外依赖任何第三方包。
 - **内存**：进程很短命，代码里一律用默认分配器分配、不逐个释放；transcript 本来也一直留在内存里。
   跑测试时要 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报"泄漏"。
@@ -118,7 +123,6 @@ skills 清单与 `/名称` 调用、图片作为 `input_image` part、会话目�
   没有 Python 的 traceback。
 - **时间**：会话 id 与日志时间用 C 库的 `localtime`/`strftime`（本地时区），`meta.json` 的 `t0` 是 Unix 秒。
 - **git 根**：向上找 `.git`（worktree 的 `.git` 文件也算），不调用 `git rev-parse`。
-- **`os:` 那一行**：`core:sys/info` 报的版本号，Windows 形如 `Windows 10.0.26300`，Linux 是内核版本。
 
 去掉的（与 Python 版一样不存在）：多 provider、流式与 WebSocket、ChatGPT 登录与鉴权存储、重试与退避、
 上下文压缩、hooks/MCP、模型价格与成本、Web/桌面界面、富终端渲染、图片落盘与剪贴板粘贴。

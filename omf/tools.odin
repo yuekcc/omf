@@ -12,23 +12,24 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
+// BASH_DESCRIPTION 是 bash 工具给模型的说明。
+BASH_DESCRIPTION :: "Run a bash command (bash -lc) in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 & then read LOG later."
+
+// BASH_PARAMETERS 是 bash 工具参数的 JSON Schema，原样写进 system prompt 的 Tools 段。
+BASH_PARAMETERS :: `{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer","description":"seconds before the command is killed"}},"required":["command"],"additionalProperties":false}`
+
 // TOOLS_JSON 是发给模型的工具定义，和 freehand-mini 的 tools.py 一致。
-TOOLS_JSON :: `[
-  {
-    "type": "function",
-    "name": "bash",
-    "description": "Run a bash command (bash -lc) in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 & then read LOG later.",
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "command": {"type": "string"},
-        "timeout_s": {"type": "integer", "description": "seconds before the command is killed"}
-      },
-      "required": ["command"],
-      "additionalProperties": false
-    }
-  }
-]`
+TOOLS_JSON :: `[{"type":"function","name":"bash","description":"` + BASH_DESCRIPTION + `","parameters":` + BASH_PARAMETERS + `}]`
+
+// tool_prompt_section 是 system prompt 的 `## Tools` 内容，形状与 ap --print-system-prompt 一样：
+// 每个工具一段 `### 名称`、说明、`Parameter JSON Schema: ...`。
+tool_prompt_section :: proc() -> string {
+	return fmt.aprintf(
+		"\n### bash\n{}\nParameter JSON Schema: {}\n",
+		BASH_DESCRIPTION,
+		BASH_PARAMETERS,
+	)
+}
 
 // tools_array 解析工具定义；解析失败说明源码里的 JSON 写坏了。
 tools_array :: proc() -> json.Array {

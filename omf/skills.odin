@@ -9,16 +9,16 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
-import sysinfo "core:sys/info"
 
 PROJECT_FILES := [?]string{"AGENTS.md", "CLAUDE.md"}
 SKILL_FILE_NAME :: "SKILL.md"
 SKILL_TEXT_LIMIT :: 8000
 DESCRIPTION_LIMIT :: 500
 
-// SKILLS_INTRO 是 <skills> 块的开场白。
-SKILLS_INTRO :: "Instructions the person keeps for particular kinds of task, one file each. " +
-	"Read a file when your task matches its description."
+// SKILL_PROMPT_INTRO 是 <available_skills> 块的开场白，和 ap 的提示词一致（只把 read_file 改成 bash）。
+SKILL_PROMPT_INTRO :: `If a skill in <available_skills> applies to the current task, read its SKILL.md first with bash using the path in <location>. Then do the steps in the skill. If more than one skill applies, select the most accurate one. If no skill applies, do not read a skill. The skill can give a relative path. Make an absolute path from the directory of that SKILL.md before you use it.
+
+The user can also start a skill with /<skill_name>. If <skill_name> matches the name of a skill exactly, use that skill in the same way.`
 
 // NO_SKILLS_NOTE 是 --skills 找不到 skill 时的那行说明。
 NO_SKILLS_NOTE :: "No skills. A skill is a directory with a SKILL.md that opens with " +
@@ -269,157 +269,125 @@ project_files :: proc(cwd: string) -> []string {
 	return found[:]
 }
 
-// user_file 是人对每个会话的指示：本框架 home 里的 AGENTS.md。
-user_file :: proc() -> (string, bool) {
-	path := join_path(session_home(), "AGENTS.md")
-	if file_exists(path) {
-		return path, true
-	}
-	return "", false
-}
-
-// os_name 拼一句系统名，形如 "Windows 10.0.19045" 或 "Linux 6.8.0"。
-os_name :: proc() -> string {
-	version, ok := sysinfo.os_version(context.temp_allocator)
-	if !ok {
-		when ODIN_OS == .Windows {
-			return "Windows"
-		} else when ODIN_OS == .Darwin {
-			return "macOS"
-		} else {
-			return "Linux"
-		}
-	}
-	name := "Unknown"
-	switch version.platform {
-	case .Windows:
-		name = "Windows"
-	case .MacOS:
-		name = "macOS"
-	case .Linux:
-		name = "Linux"
-	case .FreeBSD:
-		name = "FreeBSD"
-	case .OpenBSD:
-		name = "OpenBSD"
-	case .NetBSD:
-		name = "NetBSD"
-	case .Android:
-		name = "Android"
-	case .iOS:
-		name = "iOS"
-	case .Unknown:
-		name = "Unknown"
-	}
-	if version.platform == .Windows {
-		// Windows 把 build 号放在 kernel.minor；和 Python 的 platform.release() 一样只说版本，
-		// 但带上 build 更好排查。
-		return fmt.aprintf(
-			"{} {}.{}.{}",
-			name,
-			version.os.major,
-			version.os.minor,
-			version.kernel.minor,
-		)
-	}
-	if version.platform == .MacOS || version.platform == .iOS {
-		// macOS 报的是产品版本号，patch 为 0 时省掉它。
-		return fmt.aprintf("{} {}", name, version_text(version.os))
-	}
-	// 其它系统用内核版本：Windows 上它才是真正的 build 号。
-	return fmt.aprintf("{} {}", name, version_text(version.kernel))
-}
-
-// version_text 拼 "主.次" 或 "主.次.修订"，修订为 0 时省掉。
-version_text :: proc(version: sysinfo.Version) -> string {
-	if version.patch == 0 {
-		return fmt.aprintf("{}.{}", version.major, version.minor)
-	}
-	return fmt.aprintf("{}.{}.{}", version.major, version.minor, version.patch)
-}
-
-// machine_name 返回 CPU 架构名，形如 AMD64。
-machine_name :: proc() -> string {
-	when ODIN_ARCH == .amd64 {
-		return "AMD64"
-	} else when ODIN_ARCH == .arm64 {
-		return "ARM64"
-	} else when ODIN_ARCH == .i386 {
-		return "x86"
-	} else when ODIN_ARCH == .arm32 {
-		return "ARM"
-	} else when ODIN_ARCH == .riscv64 {
-		return "RISC-V 64"
+// platform_name 是提示词 `## Environment` 里的 OS 名，和 ap 一致。
+platform_name :: proc() -> string {
+	when ODIN_OS == .Windows {
+		return "Windows"
+	} else when ODIN_OS == .Darwin {
+		return "macOS"
+	} else when ODIN_OS == .Linux {
+		return "Linux"
 	} else {
 		return "unknown"
 	}
 }
 
-// environment 是那条 <environment> 块里的内容。
-environment :: proc(cwd: string) -> string {
-	shell := os.get_env("SHELL", context.temp_allocator)
-	shell_name := "sh"
-	if shell != "" {
-		shell_name = filepath.base(shell)
+// environment_section 是 system prompt 里的 `## Environment` 节。
+environment_section :: proc(cwd: string) -> string {
+	b := strings.builder_make()
+	strings.write_string(&b, "## Environment\n\n")
+	fmt.sbprintf(&b, "- OS: {}\n", platform_name())
+	fmt.sbprintf(&b, "- cwd: {}\n", display_path(absolute_path(cwd)))
+	fmt.sbprintf(&b, "- current time: {}\n", local_stamp("%Y-%m-%d %H:%M:%S", now_unix()))
+	repository := "no"
+	if _, ok := git_root(cwd); ok {
+		repository = "yes"
 	}
-	lines := make([dynamic]string, 0, 5)
-	append(&lines, fmt.aprintf("cwd: {}", absolute_path(cwd)))
-	append(&lines, fmt.aprintf("os: {} ({})", os_name(), machine_name()))
-	append(&lines, fmt.aprintf("shell: {} (commands run in bash -lc)", shell_name))
-	append(&lines, fmt.aprintf("date: {}", local_stamp("%Y-%m-%d", now_unix())))
-	if root, ok := git_root(cwd); ok {
-		append(&lines, fmt.aprintf("git repository: {}", root))
-	}
-	return strings.join(lines[:], "\n")
+	fmt.sbprintf(&b, "- git repository: {}\n", repository)
+	return strings.to_string(b)
 }
 
-// context_block 是会话第一条消息前面那一段：环境、人自己的 AGENTS.md、项目的、以及 skills 在哪。
-// 没有的东西不加，所以没有这些文件的会话和以前一样开场。
-context_block :: proc(cwd: string, max_chars: int = 40000) -> string {
-	parts := make([dynamic]string, 0, 6)
-	append(&parts, fmt.aprintf("<environment>\n{}\n</environment>", environment(cwd)))
-	if mine, ok := user_file(); ok {
-		append(&parts, instruction_block("user_instructions", mine, max_chars))
-	}
-	for path in project_files(cwd) {
-		append(&parts, instruction_block("project_instructions", path, max_chars))
-	}
-	listed := make([dynamic]Skill, 0, 8)
+// skills_prompt_block 是 `## Available skills` 节的内容：开场白加 <available_skills> 块。
+// 没有可告知的 skill 时返回空串，这一节就不出现。
+skills_prompt_block :: proc(cwd: string) -> string {
+	b := strings.builder_make()
+	wrote_any := false
 	for skill in skills_list(cwd) {
-		if skill.model_invocation {
-			append(&listed, skill)
+		if !skill.model_invocation {
+			continue
 		}
-	}
-	if len(listed) > 0 {
-		rows := strings.builder_make()
-		for skill in listed {
-			strings.write_string(
-				&rows,
-				fmt.aprintf("- {}: {} ({})\n", skill.name, skill.description, skill.path),
-			)
+		if !wrote_any {
+			strings.write_string(&b, SKILL_PROMPT_INTRO)
+			strings.write_string(&b, "\n\n<available_skills>\n")
+			wrote_any = true
 		}
-		append(
-			&parts,
-			fmt.aprintf(
-				"<skills>\n{}\n{}</skills>",
-				SKILLS_INTRO,
-				strings.to_string(rows),
-			),
-		)
+		strings.write_string(&b, "  <skill>\n")
+		fmt.sbprintf(&b, "    <name>%s</name>\n", escape_xml(skill.name))
+		fmt.sbprintf(&b, "    <description>%s</description>\n", escape_xml(skill.description))
+		fmt.sbprintf(&b, "    <location>%s</location>\n", escape_xml(display_path(skill.path)))
+		strings.write_string(&b, "  </skill>\n")
 	}
-	return fmt.aprintf("<context>\n{}\n</context>\n\n", strings.join(parts[:], "\n"))
-}
-
-// instruction_block 把一个指示文件包成一段带路径的 XML 片段，过长就截断。
-instruction_block :: proc(tag, path: string, max_chars: int) -> string {
-	text, ok := read_text(path)
-	if !ok {
+	if !wrote_any {
 		return ""
 	}
-	if len(text) > max_chars {
-		text = strings.concatenate({text[:max_chars], fmt.aprintf("\n…[truncated; full file: {}]", path)})
+	strings.write_string(&b, "</available_skills>")
+	return strings.to_string(b)
+}
+
+// global_memory 是人共享的全局 AGENTS.md：~/.agents/AGENTS.md，和 ap 一致。
+global_memory :: proc() -> (string, bool) {
+	home, ok := user_home()
+	if !ok {
+		return "", false
 	}
-	return fmt.aprintf("<{} path=\"{}\">\n{}\n</{}>", tag, path, strings.trim_space(text), tag)
+	path := join_path(home, ".agents", "AGENTS.md")
+	if !file_exists(path) {
+		return "", false
+	}
+	return read_text(path)
+}
+
+// prompt_sections 是拼在 system prompt 末尾的各节，顺序与 ap --print-system-prompt 一致：
+// 环境、可用技能、全局记忆、项目记忆。没有内容的节不出现。
+prompt_sections :: proc(cwd: string) -> []string {
+	sections := make([dynamic]string, 0, 8)
+	append(&sections, environment_section(cwd))
+	if block := skills_prompt_block(cwd); block != "" {
+		append(&sections, fmt.aprintf("## Available skills\n\n{}\n", block))
+	}
+	if text, ok := global_memory(); ok {
+		append(
+			&sections,
+			fmt.aprintf("## Global memory (AGENTS.md)\n\n<global_agent_md>\n{}\n</global_agent_md>\n", text),
+		)
+	}
+	for path in project_files(cwd) {
+		if text, ok := read_text(path); ok {
+			append(
+				&sections,
+				fmt.aprintf(
+					"## Project memory ({})\n\n<project_agent_md>\n{}\n</project_agent_md>\n",
+					display_path(path),
+					text,
+				),
+			)
+		}
+	}
+	return sections[:]
+}
+
+// build_system_prompt 拼出完整的 system prompt：prompt.md 正文加 `## Tools`，再加各个分节，
+// 切分与空行跟 ap --print-system-prompt 的输出一致。
+build_system_prompt :: proc(base, cwd: string) -> string {
+	b := strings.builder_make()
+	strings.write_string(&b, base)
+	if !strings.has_suffix(base, "\n") {
+		strings.write_byte(&b, '\n')
+	}
+	strings.write_string(&b, "\n## Tools\n")
+	strings.write_string(&b, tool_prompt_section())
+	strings.write_string(&b, "\n")
+	for section in prompt_sections(cwd) {
+		if len(section) == 0 {
+			continue
+		}
+		strings.write_byte(&b, '\n')
+		strings.write_string(&b, section)
+		if !strings.has_suffix(section, "\n") {
+			strings.write_byte(&b, '\n')
+		}
+	}
+	return strings.to_string(b)
 }
 
 // expand 把 `/名称 参数` 变成"读这个 skill 的文件并照做"；不是 skill 时返回 false。

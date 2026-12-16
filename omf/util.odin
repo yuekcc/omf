@@ -276,6 +276,23 @@ append_text :: proc(path: string, text: string) -> bool {
 	return true
 }
 
+// display_path 把路径分隔符统一成 `/`，用于提示词里的 cwd 和 skill 位置。
+display_path :: proc(path: string) -> string {
+	out, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
+	return out
+}
+
+// escape_xml 转义 XML 文本里的保留字符，用于 <available_skills> 的字段。
+escape_xml :: proc(text: string) -> string {
+	out := text
+	out, _ = strings.replace_all(out, "&", "&amp;", context.temp_allocator)
+	out, _ = strings.replace_all(out, "<", "&lt;", context.temp_allocator)
+	out, _ = strings.replace_all(out, ">", "&gt;", context.temp_allocator)
+	out, _ = strings.replace_all(out, "\"", "&quot;", context.temp_allocator)
+	out, _ = strings.replace_all(out, "'", "&apos;", context.temp_allocator)
+	return out
+}
+
 // round_3 保留三位小数，对应 Python 的 round(x, 3)。
 round_3 :: proc(value: f64) -> f64 {
 	return f64(i64(value * 1000 + 0.5)) / 1000
