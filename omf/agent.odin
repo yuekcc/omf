@@ -208,7 +208,7 @@ save_transcript :: proc(agent: ^Agent, good: bool = true) -> bool {
 	assert(agent.saved_len == len(agent.items))
 	if good {
 		good_path := join_path(agent.state_dir, "transcript.last_good.json")
-		if !copy_file(transcript_path(agent), good_path) {
+		if !write_bytes_atomic(good_path, raw) {
 			warn("[omf] cannot write transcript.last_good.json in", agent.state_dir)
 		}
 	}
@@ -261,6 +261,7 @@ load_transcript_if_edited :: proc(agent: ^Agent) {
 	}
 	agent.items = rebuilt
 	agent.transcript_sha = digest
+	agent.saved_len = len(items)
 	agent.meta.transcript_edits += 1
 	kept := ""
 	if len(tail) > 0 {
@@ -321,40 +322,58 @@ save_meta :: proc(agent: ^Agent) {
 	}
 }
 
-// load_state 读回 meta.json 与 transcript.json；返回是不是续上一个已有会话。
-load_state :: proc(agent: ^Agent) -> bool {
-	value, ok := read_json_file(join_path(agent.state_dir, "meta.json"))
-	if !ok {
-		return false
-	}
-	object, is_object := object_of(value)
-	if !is_object || len(object) == 0 {
-		return false
-	}
-	agent.meta = meta_from_json(object)
+// load_transcript_into 把磁盘上的 transcript.json（坏了就用 last_good）读进 agent。
+// 返回是否存在 transcript.json。
+load_transcript_into :: proc(agent: ^Agent) -> bool {
 	data, has_transcript := read_bytes(transcript_path(agent))
-	if has_transcript {
-		loaded, items, _ := parse_transcript(data)
-		rebuilt := make([dynamic]json.Value, 0, len(items))
-		if loaded {
-			append(&rebuilt, ..items)
-			agent.transcript_sha = sha256_hex(string(data))
-		} else {
-			// transcript.json 坏了：退回上一份确认可用的。
-			good := join_path(agent.state_dir, "transcript.last_good.json")
-			if good_value, good_ok := read_json_file(good); good_ok {
-				if good_object, good_is_object := object_of(good_value); good_is_object {
-					if good_items, has_good := obj_array(good_object, "items"); has_good {
-						append(&rebuilt, ..good_items[:])
-					}
+	if !has_transcript {
+		return false
+	}
+	loaded, items, _ := parse_transcript(data)
+	rebuilt := make([dynamic]json.Value, 0, len(items))
+	if loaded {
+		append(&rebuilt, ..items)
+		agent.transcript_sha = sha256_hex(string(data))
+	} else {
+		// transcript.json 坏了：退回上一份确认可用的。
+		good := join_path(agent.state_dir, "transcript.last_good.json")
+		if good_value, good_ok := read_json_file(good); good_ok {
+			if good_object, good_is_object := object_of(good_value); good_is_object {
+				if good_items, has_good := obj_array(good_object, "items"); has_good {
+					append(&rebuilt, ..good_items[:])
 				}
 			}
-			agent.transcript_sha = ""
 		}
-		agent.items = rebuilt
-		agent.saved_len = len(agent.items)
+		agent.transcript_sha = ""
 	}
+	agent.items = rebuilt
+	agent.saved_len = len(agent.items)
 	return true
+}
+
+// load_state 读回 meta.json 与 transcript.json；返回是不是续上一个已有会话。
+// meta.json 缺失或坏了但 transcript.json 还在时，仍算续上，免得旧对话被覆盖。
+load_state :: proc(agent: ^Agent) -> bool {
+	meta_loaded := false
+	value, ok := read_json_file(join_path(agent.state_dir, "meta.json"))
+	if ok {
+		if object, is_object := object_of(value); is_object && len(object) > 0 {
+			agent.meta = meta_from_json(object)
+			meta_loaded = true
+		}
+	}
+	has_transcript := load_transcript_into(agent)
+	if meta_loaded {
+		return true
+	}
+	if has_transcript {
+		append(
+			&agent.notes,
+			"[harness] meta.json was missing or unreadable; state was loaded from transcript.json.",
+		)
+		return true
+	}
+	return false
 }
 
 // start 读状态、配置和提示词；返回是否续上了以前的运行。

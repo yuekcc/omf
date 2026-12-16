@@ -130,6 +130,10 @@ test_config_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, back.max_turns, 0)
 	testing.expect_value(t, back.workdir, "/tmp/work")
 	testing.expect_value(t, back.model, config.model)
+	empty := config_to_json(default_config("/tmp/work", false))
+	empty["workdir"] = json.String("")
+	back_empty := config_from_json(empty, "/tmp/home")
+	testing.expect_value(t, back_empty.workdir, "/tmp/home")
 }
 
 // 目标：format_commas 与 zero_pad 的输出和 Python 的格式化一致。
@@ -287,4 +291,45 @@ test_render_clean :: proc(t: ^testing.T) {
 	testing.expect_value(t, clean("\x1b(Bx\x00\x07y\r"), "xy")
 	// 不完整的 CSI 不吞掉后面的普通字符。
 	testing.expect_value(t, clean("\x1b[12"), "[12")
+}
+
+// 目标：同一轮里连续采纳两次 transcript 编辑，不会把第一次编辑的 item 再重复一次。
+@(test)
+test_double_transcript_edit_no_duplicates :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-test-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	agent := agent_new(home, true)
+	agent.cfg = default_config(home, true)
+	append(&agent.items, provider_note("a"))
+	append(&agent.items, provider_note("b"))
+	testing.expect(t, save_transcript(&agent, true))
+
+	write_transcript_labels(transcript_path(&agent), []string{"x1", "x2", "x3", "x4"})
+	append(&agent.items, provider_note("tail"))
+	load_transcript_if_edited(&agent)
+	write_transcript_labels(transcript_path(&agent), []string{"y1", "y2", "y3"})
+	load_transcript_if_edited(&agent)
+
+	testing.expect_value(t, len(agent.items), 4)
+	expected := [?]string{"y1", "y2", "y3", "tail"}
+	for index in 0 ..< 4 {
+		object, _ := object_of(agent.items[index])
+		content, _ := obj_array(object, "content")
+		part, _ := object_of(content[0])
+		testing.expect_value(t, obj_string(part, "text", ""), expected[index])
+	}
+}
+
+// write_transcript_labels 把一个 item 列表写进 transcript.json，方便测试外部修改。
+write_transcript_labels :: proc(path: string, labels: []string) {
+	document := new_object(1)
+	items := new_array(len(labels))
+	for label in labels {
+		append(&items, provider_note(label))
+	}
+	document["items"] = array_value(items)
+	_, _ = write_json_file(path, document)
 }

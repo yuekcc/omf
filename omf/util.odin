@@ -124,15 +124,6 @@ write_text :: proc(path: string, text: string) -> bool {
 	return os.write_entire_file(path, transmute([]byte)text) == nil
 }
 
-// copy_file 覆盖复制一个文件。
-copy_file :: proc(from, to: string) -> bool {
-	data, ok := read_bytes(from)
-	if !ok {
-		return false
-	}
-	return os.write_entire_file(to, data) == nil
-}
-
 // file_exists 报告有没有这个普通文件。
 file_exists :: proc(path: string) -> bool {
 	return os.is_file(path)
@@ -210,15 +201,6 @@ filepath_base :: proc(path: string) -> string {
 	return filepath.base(path)
 }
 
-// env_or 读环境变量，没有就返回默认值。
-env_or :: proc(key: string, fallback: string) -> string {
-	value := os.get_env(key, context.temp_allocator)
-	if value == "" {
-		return fallback
-	}
-	return strings.clone(value)
-}
-
 // stdin_read_all 读完标准输入，用来支持 `task == "-"`。
 stdin_read_all :: proc() -> string {
 	data, err := os.read_entire_file_from_file(os.stdin, context.allocator)
@@ -293,11 +275,6 @@ user_home :: proc() -> (string, bool) {
 		return "", false
 	}
 	return home, true
-}
-
-// path_exists 报告路径（文件或目录）是否存在。
-path_exists :: proc(path: string) -> bool {
-	return os.exists(path)
 }
 
 // append_text 往文件末尾追加内容，不存在就建。

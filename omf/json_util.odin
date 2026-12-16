@@ -4,10 +4,6 @@ package main
 
 import "core:encoding/json"
 
-Json_Value :: json.Value
-Json_Object :: json.Object
-Json_Array :: json.Array
-
 json_null :: proc() -> json.Value {
 	return json.Null(nil)
 }

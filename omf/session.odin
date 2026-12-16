@@ -68,6 +68,9 @@ default_config :: proc(workdir: string, interactive: bool) -> Config {
 // config_from_json 读 config.json：缺的字段用默认值补上，多余字段忽略。
 config_from_json :: proc(object: json.Object, home: string) -> Config {
 	workdir := obj_string(object, "workdir", home)
+	if workdir == "" {
+		workdir = home
+	}
 	config := default_config(workdir, false)
 	config.model = obj_string(object, "model", config.model)
 	config.api_base = obj_string(object, "api_base", config.api_base)
