@@ -1,8 +1,18 @@
 """Plain terminal rendering: no colors, no spinners, no layout. Each event is a few print() calls."""
 from __future__ import annotations
 
+import re
 import sys
 from typing import Any, TextIO
+
+# A model reply, a command or its output written raw could clear the screen, draw over the interface or set the
+# clipboard. Strip terminal control sequences before printing; newlines and tabs stay. Keep in sync with ui.clean.
+ESCAPES = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]"
+                     r"|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def clean(text: Any) -> str:
+    return ESCAPES.sub("", str(text))
 
 
 class PlainRenderer:
@@ -14,7 +24,7 @@ class PlainRenderer:
         self.show_reply = show_reply
 
     def _say(self, text: str) -> None:
-        print(text, file=self.stream, flush=True)
+        print(clean(text), file=self.stream, flush=True)
 
     def __call__(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "tool_start":

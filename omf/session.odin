@@ -24,7 +24,7 @@ HOME_ENV :: "MINI_FREEHAND_HOME"
 HOME_DIR_NAME :: ".freehand-mini"
 SESSIONS_DIR_NAME :: "sessions"
 
-VERSION :: "0.1.0-omf"
+VERSION :: "0.1.1-omf"
 
 // 内置的系统提示词：编译进二进制，建会话时写进会话目录，之后以会话里的那份为准。
 PROMPT_TEMPLATE :: #load("prompt.md", string)

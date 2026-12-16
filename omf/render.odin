@@ -5,6 +5,86 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 
+// clean 去掉终端控制序列：模型回复、命令或输出原样写出去可能会清屏、覆盖界面或设置剪贴板。
+// 换行和制表符保留。与 Python 版 render.clean 保持一致。
+clean :: proc(text: string) -> string {
+	builder := strings.builder_make_len_cap(0, len(text))
+	i := 0
+	for i < len(text) {
+		b := text[i]
+		if b == 0x1b {
+			// CSI: ESC [ 参数 中间字节 终止字节
+			if i + 1 < len(text) && text[i+1] == '[' {
+				j := i + 2
+				for j < len(text) && is_csi_parameter(text[j]) {
+					j += 1
+				}
+				for j < len(text) && is_csi_intermediate(text[j]) {
+					j += 1
+				}
+				if j < len(text) && is_csi_final(text[j]) {
+					i = j + 1
+					continue
+				}
+				i += 1
+				continue
+			}
+			// OSC: ESC ] 内容 (BEL 或 ESC \)
+			if i + 1 < len(text) && text[i+1] == ']' {
+				j := i + 2
+				for j < len(text) && text[j] != 0x07 && text[j] != 0x1b {
+					j += 1
+				}
+				if j < len(text) && text[j] == 0x07 {
+					i = j + 1
+					continue
+				}
+				if j + 1 < len(text) && text[j] == 0x1b && text[j+1] == '\\' {
+					i = j + 2
+					continue
+				}
+				i += 1
+				continue
+			}
+			// 字符集选择: ESC ( 或 ) 后面跟一个字母或数字
+			if i + 2 < len(text) && (text[i+1] == '(' || text[i+1] == ')') &&
+			   is_ascii_upper_or_digit(text[i+2]) {
+				i += 3
+				continue
+			}
+			i += 1
+			continue
+		}
+		if is_stripped_control(b) {
+			i += 1
+			continue
+		}
+		strings.write_byte(&builder, b)
+		i += 1
+	}
+	return strings.to_string(builder)
+}
+
+is_csi_parameter :: proc(b: byte) -> bool {
+	return (b >= '0' && b <= '9') || b == ';' || b == '?' || b == '<' || b == '>' || b == '='
+}
+
+is_csi_intermediate :: proc(b: byte) -> bool {
+	return b >= 0x20 && b <= 0x2f
+}
+
+is_csi_final :: proc(b: byte) -> bool {
+	return b >= 0x40 && b <= 0x7e
+}
+
+is_ascii_upper_or_digit :: proc(b: byte) -> bool {
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+is_stripped_control :: proc(b: byte) -> bool {
+	return b <= 0x08 || (b >= 0x0b && b <= 0x1f) || b == 0x7f
+}
+
 // Renderer 把 agent 的事件打到一个流上。
 // headless 运行时把工具活动打到 stderr，把 stdout 留给最终回复。
 Renderer :: struct {
@@ -40,7 +120,7 @@ renderer_say :: proc(renderer: ^Renderer, text: string) {
 		return
 	}
 	// 写不出去（比如管道被关掉）也没有补救手段，静默跳过。
-	fmt.fprintln(renderer.stream, text)
+	fmt.fprintln(renderer.stream, clean(text))
 }
 
 // render_event 按事件种类打印。

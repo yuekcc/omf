@@ -311,9 +311,9 @@ run :: proc(argv: []string) -> int {
 		code := run_headless(&agent, "", false)
 		if len(agent.meta.finish_summary) > 0 {
 			if code == 0 {
-				fmt.println(agent.meta.finish_summary)
+				fmt.println(clean(agent.meta.finish_summary))
 			} else {
-				fmt.fprintln(os.stderr, agent.meta.finish_summary)
+				fmt.fprintln(os.stderr, clean(agent.meta.finish_summary))
 			}
 		}
 		return code

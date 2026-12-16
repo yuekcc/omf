@@ -26,9 +26,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mini import images, providers, session, skills, tools
-from mini.render import PlainRenderer
+from mini.render import PlainRenderer, clean
 
-VERSION = "0.1.0-mini"
+VERSION = "0.1.1-mini"
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 
 
@@ -474,7 +474,7 @@ def main(argv: list[str] | None = None) -> int:
             (agent.state_dir / "last_error.txt").write_text(tb, encoding="utf-8")
             return 1
         if agent.meta.get("finish_summary"):
-            print(agent.meta["finish_summary"], file=sys.stdout if rc == 0 else sys.stderr)
+            print(clean(agent.meta["finish_summary"]), file=sys.stdout if rc == 0 else sys.stderr)
         return rc
     try:
         return run_interactive(agent, PlainRenderer())

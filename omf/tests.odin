@@ -272,3 +272,14 @@ test_interrupted_repairs_transcript :: proc(t: ^testing.T) {
 	testing.expect_value(t, obj_string(result, "output", ""), INTERRUPTED_RESULT)
 	testing.expect_value(t, agent.meta.status, STATUS_IDLE)
 }
+
+// 目标：clean 去掉终端控制序列和其余控制字符，保留换行与制表符。
+@(test)
+test_render_clean :: proc(t: ^testing.T) {
+	testing.expect_value(t, clean("plain\tline\n"), "plain\tline\n")
+	testing.expect_value(t, clean("\x1b[31mred\x1b[0m\n"), "red\n")
+	testing.expect_value(t, clean("\x1b]0;title\x07hi\x1b]0;t\x1b\\!"), "hi!")
+	testing.expect_value(t, clean("\x1b(Bx\x00\x07y\r"), "xy")
+	// 不完整的 CSI 不吞掉后面的普通字符。
+	testing.expect_value(t, clean("\x1b[12"), "[12")
+}
