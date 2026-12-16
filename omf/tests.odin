@@ -293,6 +293,31 @@ test_render_clean :: proc(t: ^testing.T) {
 	testing.expect_value(t, clean("\x1b[12"), "[12")
 }
 
+// 目标：parse_response 把 401、非 JSON、error 对象都变成对的 Api_Error，正常回复能解析。
+@(test)
+test_parse_response :: proc(t: ^testing.T) {
+	_, err_401, ok_401 := parse_response(401, `{"error":{"message":"bad key"}}`)
+	testing.expect(t, !ok_401)
+	testing.expect_value(t, err_401.status, 401)
+	testing.expect_value(t, err_401.body, `{"error":{"message":"bad key"}}`)
+
+	_, err_json, ok_json := parse_response(200, "not json")
+	testing.expect(t, !ok_json)
+	testing.expect_value(t, err_json.status, 200)
+	testing.expect(t, strings.contains(err_json.body, "not JSON"))
+
+	_, err_object, ok_object := parse_response(200, `{"error":{"message":"boom"}}`)
+	testing.expect(t, !ok_object)
+	testing.expect_value(t, err_object.status, 200)
+	testing.expect(t, strings.contains(err_object.body, "boom"))
+
+	parsed, _, ok_reply := parse_response(200, `{"id":"r1","output":[]}`)
+	testing.expect(t, ok_reply)
+	object, is_object := object_of(parsed)
+	testing.expect(t, is_object)
+	testing.expect_value(t, obj_string(object, "id", ""), "r1")
+}
+
 // 目标：meta.json 缺失但 transcript.json 还在时，仍算续上，旧对话不被覆盖。
 @(test)
 test_missing_meta_keeps_transcript :: proc(t: ^testing.T) {

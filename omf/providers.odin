@@ -105,9 +105,7 @@ curl_write_cb :: proc "c" (buffer: [^]byte, size, count: c.size_t, userdata: raw
 	context = runtime.default_context()
 	sink := cast(^Curl_Sink)userdata
 	total := int(size * count)
-	for i in 0 ..< total {
-		append(&sink.buffer, buffer[i])
-	}
+	append(&sink.buffer, ..buffer[0:total])
 	return c.size_t(total)
 }
 
@@ -175,6 +173,7 @@ provider_call :: proc(
 	curl.easy_setopt(handle, .HTTPHEADER, headers)
 	curl.easy_setopt(handle, .WRITEFUNCTION, curl_write_cb)
 	curl.easy_setopt(handle, .WRITEDATA, &sink)
+	curl.easy_setopt(handle, .NOPROGRESS, c.long(0))
 	curl.easy_setopt(handle, .XFERINFOFUNCTION, curl_progress_cb)
 	curl.easy_setopt(handle, .TIMEOUT_MS, c.long(config.request_timeout_s * 1000))
 	curl.easy_setopt(handle, .FOLLOWLOCATION, c.long(1))
@@ -191,11 +190,15 @@ provider_call :: proc(
 
 	http_code: c.long
 	curl.easy_getinfo(handle, .RESPONSE_CODE, &http_code)
-	raw := repair_utf8(string(sink.buffer[:]))
-	if http_code >= 400 {
-		return nil, Api_Error{int(http_code), raw}, false
-	}
+	return parse_response(int(http_code), string(sink.buffer[:]))
+}
 
+// parse_response 把 HTTP 状态码和响应体变成回复对象、错误和是否成功。
+parse_response :: proc(http_code: int, raw_bytes: string) -> (json.Value, Api_Error, bool) {
+	raw := repair_utf8(raw_bytes)
+	if http_code >= 400 {
+		return nil, Api_Error{http_code, raw}, false
+	}
 	parsed, parse_error := json.parse_string(raw, .JSON5, true)
 	if parse_error != nil {
 		return nil, Api_Error{200, fmt.aprintf("the reply was not JSON: {}", head_of(raw, 500))}, false
@@ -286,8 +289,8 @@ provider_digest :: proc(resp: json.Value) -> Digest {
 	return digest
 }
 
-// provider_open_calls 找出还没有结果的调用：进程被打断时它们需要补一个错误结果。
-provider_open_calls :: proc(items: []json.Value) -> [dynamic]string {
+// answered_call_ids 收集已经有 function_call_output 的调用 id。
+answered_call_ids :: proc(items: []json.Value) -> map[string]bool {
 	answered := make(map[string]bool, 8)
 	for item in items {
 		if item_type(item) != "function_call_output" {
@@ -297,6 +300,12 @@ provider_open_calls :: proc(items: []json.Value) -> [dynamic]string {
 			answered[obj_string(object, "call_id", "")] = true
 		}
 	}
+	return answered
+}
+
+// provider_open_calls 找出还没有结果的调用：进程被打断时它们需要补一个错误结果。
+provider_open_calls :: proc(items: []json.Value) -> [dynamic]string {
+	answered := answered_call_ids(items)
 	open := make([dynamic]string, 0, 2)
 	for item in items {
 		if item_type(item) != "function_call" {
@@ -317,14 +326,7 @@ provider_open_calls :: proc(items: []json.Value) -> [dynamic]string {
 // provider_pair_calls 给每个没有结果的调用就地补一条错误结果，让下一次请求是合法的。
 // 返回值是补了多少个。
 provider_pair_calls :: proc(items: ^[dynamic]json.Value, text: string) -> int {
-	have := make(map[string]bool, 8)
-	for item in items^ {
-		if item_type(item) == "function_call_output" {
-			if object, ok := object_of(item); ok {
-				have[obj_string(object, "call_id", "")] = true
-			}
-		}
-	}
+	have := answered_call_ids(items^[:])
 	out := make([dynamic]json.Value, 0, len(items^) + 4)
 	pending := make([dynamic]string, 0, 2)
 	added := 0
