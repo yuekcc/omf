@@ -320,6 +320,25 @@ run :: proc(argv: []string) -> int {
 	return run_interactive(&agent)
 }
 
+// interactive_command 处理 /开头的内置命令；返回是否已处理以及是否退出。
+interactive_command :: proc(agent: ^Agent, text: string) -> (handled: bool, quit: bool) {
+	switch text {
+	case "/quit", "/exit", "/q":
+		return true, true
+	case "/help":
+		fmt.println(HELP)
+	case "/status":
+		fmt.println(status_line(agent))
+	case "/transcript":
+		fmt.println(transcript_path(agent))
+	case "/skills":
+		fmt.println(strings.trim_right(describe_skills(agent.cfg.workdir), "\n"))
+	case:
+		return false, false
+	}
+	return true, false
+}
+
 // run_interactive 是交互模式：一行一条消息，/开头的命令由本程序处理。
 run_interactive :: proc(agent: ^Agent) -> int {
 	resumed := start(agent)
@@ -334,52 +353,49 @@ run_interactive :: proc(agent: ^Agent) -> int {
 	for {
 		fmt.fprint(os.stdout, "> ")
 		line, read_error := bufio.reader_read_string(&reader, '\n')
-		if read_error != nil {
+		at_end := read_error != nil
+		if at_end {
 			if interrupt_pending() {
 				// 在提示符上按 Ctrl-C：清掉这一行，不结束会话。
 				clear_interrupt()
 				fmt.println()
 				continue
 			}
-			fmt.println()
-			return 0
+			if len(strings.trim_space(line)) == 0 {
+				fmt.println()
+				return 0
+			}
 		}
 		text := strings.trim_space(line)
 		if len(text) == 0 {
 			continue
 		}
-		switch text {
-		case "/quit", "/exit", "/q":
+		handled, quit := interactive_command(agent, text)
+		if quit {
 			return 0
-		case "/help":
-			fmt.println(HELP)
-			continue
-		case "/status":
-			fmt.println(status_line(agent))
-			continue
-		case "/transcript":
-			fmt.println(transcript_path(agent))
-			continue
-		case "/skills":
-			fmt.println(strings.trim_right(describe_skills(agent.cfg.workdir), "\n"))
-			continue
 		}
-		message := text
-		if expanded, ok := expand_skill(agent.cfg.workdir, text); ok {
-			message = expanded
-		}
-		result := submit(agent, message)
-		switch result.status {
-		case STATUS_INTERRUPT:
-			interrupted(agent)
-			clear_interrupt()
-			notify(agent, "[interrupted]")
-		case STATUS_ERROR:
-			agent_observe(agent, Render_Event{kind = .Error, text = result.summary})
-		case:
-			if !is_blank(result.summary) {
-				agent_observe(agent, Render_Event{kind = .Reply, text = result.summary})
+		if !handled {
+			message := text
+			if expanded, ok := expand_skill(agent.cfg.workdir, text); ok {
+				message = expanded
 			}
+			result := submit(agent, message)
+			switch result.status {
+			case STATUS_INTERRUPT:
+				interrupted(agent)
+				clear_interrupt()
+				notify(agent, "[interrupted]")
+			case STATUS_ERROR:
+				agent_observe(agent, Render_Event{kind = .Error, text = result.summary})
+			case:
+				if !is_blank(result.summary) {
+					agent_observe(agent, Render_Event{kind = .Reply, text = result.summary})
+				}
+			}
+		}
+		if at_end {
+			fmt.println()
+			return 0
 		}
 	}
 }
