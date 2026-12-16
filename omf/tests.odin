@@ -300,6 +300,29 @@ test_render_clean :: proc(t: ^testing.T) {
 	testing.expect_value(t, clean("\x1b[12"), "[12")
 }
 
+// 目标：find_images 先看大小，太大和不是图片的文件只报问题、不读成图片。
+@(test)
+test_find_images_limits :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	dir := join_path(temp, fmt.aprintf("img-{}", random_suffix(8)))
+	defer os.remove_all(dir)
+	make_dirs(dir)
+	png_signature := [?]u8{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	big := make([]u8, 16)
+	copy(big, png_signature[:])
+	testing.expect(t, write_bytes_atomic(join_path(dir, "big.png"), big))
+	fake := [?]u8{'t', 'e', 'x', 't', 'd', 'a', 't', 'a'}
+	testing.expect(t, write_bytes_atomic(join_path(dir, "fake.png"), fake[:]))
+	testing.expect(t, write_bytes_atomic(join_path(dir, "good.png"), png_signature[:]))
+
+	found, problems := find_images("look at big.png fake.png good.png", dir, 10)
+	testing.expect_value(t, len(found), 1)
+	testing.expect_value(t, len(problems), 2)
+	delete(found)
+	delete(problems)
+}
+
 // 目标：parse_response 把 401、非 JSON、error 对象都变成对的 Api_Error，正常回复能解析。
 @(test)
 test_parse_response :: proc(t: ^testing.T) {

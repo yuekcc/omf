@@ -366,6 +366,10 @@ find_images :: proc(
 			continue
 		}
 		seen[path] = true
+		if size, size_ok := file_size(path); size_ok && size > i64(max_bytes) {
+			append(&notes, fmt.aprintf("{} was not attached (too large)", path))
+			continue
+		}
 		data, read_ok := read_bytes(path)
 		if !read_ok {
 			append(&notes, fmt.aprintf("{} was not attached (cannot be read)", path))
