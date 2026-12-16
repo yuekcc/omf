@@ -300,6 +300,30 @@ test_render_clean :: proc(t: ^testing.T) {
 	testing.expect_value(t, clean("\x1b[12"), "[12")
 }
 
+// 目标：仓库根就是 cwd（或不在 git 仓库里）时，project_files 不会走到仓库外面。
+@(test)
+test_project_files_stops_at_repo_root :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	base := join_path(temp, fmt.aprintf("pf-{}", random_suffix(8)))
+	defer os.remove_all(base)
+	repo := join_path(base, "repo")
+	sub := join_path(repo, "sub")
+	make_dirs(join_path(repo, ".git"))
+	make_dirs(sub)
+	write_text(join_path(base, "AGENTS.md"), "outer")
+	write_text(join_path(repo, "AGENTS.md"), "inner")
+	write_text(join_path(sub, "AGENTS.md"), "sub")
+
+	at_root := project_files(repo)
+	testing.expect_value(t, len(at_root), 1)
+	testing.expect(t, equal_path(at_root[0], join_path(repo, "AGENTS.md")))
+	at_sub := project_files(sub)
+	testing.expect_value(t, len(at_sub), 2)
+	testing.expect(t, equal_path(at_sub[0], join_path(repo, "AGENTS.md")))
+	testing.expect(t, equal_path(at_sub[1], join_path(sub, "AGENTS.md")))
+}
+
 // 目标：find_images 先看大小，太大和不是图片的文件只报问题、不读成图片。
 @(test)
 test_find_images_limits :: proc(t: ^testing.T) {

@@ -241,19 +241,16 @@ project_files :: proc(cwd: string) -> []string {
 	if git_root_value, ok := git_root(cwd); ok {
 		root = absolute_path(git_root_value)
 	}
-	// 先收集 cwd 到 root 之间的目录，再从外往里走。
+	// 先收集 cwd 到 root 之间的目录（含 root），再从外往里走。
 	dirs := make([dynamic]string, 0, 4)
 	append(&dirs, resolved)
 	dir := resolved
-	for {
+	for !equal_path(dir, root) {
 		parent := parent_dir(dir)
 		if parent == "" {
 			break
 		}
 		append(&dirs, parent)
-		if equal_path(parent, root) {
-			break
-		}
 		dir = parent
 	}
 	found := make([dynamic]string, 0, 4)
