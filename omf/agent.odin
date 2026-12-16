@@ -688,10 +688,9 @@ submit :: proc(agent: ^Agent, text: string) -> Turn_Result {
 	return result
 }
 
-// run_headless 处理 task（或 task.md）直到模型不再调用工具。续上会话时 task 是它的下一条消息；
-// 新会话则从它开场。
-run_headless :: proc(agent: ^Agent, task: string, has_task: bool) -> int {
-	resumed := start(agent)
+// prepare_headless_task 读会话并加上开场任务：续上会话时 task 是下一条消息，新会话从它开场。
+prepare_headless_task :: proc(agent: ^Agent, task: string, has_task: bool) -> (resumed: bool) {
+	resumed = start(agent)
 	if resumed {
 		if has_task {
 			ask(agent, task)
@@ -709,6 +708,12 @@ run_headless :: proc(agent: ^Agent, task: string, has_task: bool) -> int {
 		ask(agent, task_text)
 		save_transcript(agent, true)
 	}
+	return resumed
+}
+
+// run_headless 处理 task（或 task.md）直到模型不再调用工具。
+run_headless :: proc(agent: ^Agent, task: string, has_task: bool) -> int {
+	prepare_headless_task(agent, task, has_task)
 	agent_log(agent, fmt.aprintf("start: model={} workdir={}", agent.cfg.model, agent.cfg.workdir))
 	result := run_turn(agent)
 	if result.status == STATUS_INTERRUPT {

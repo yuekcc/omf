@@ -293,6 +293,53 @@ test_render_clean :: proc(t: ^testing.T) {
 	testing.expect_value(t, clean("\x1b[12"), "[12")
 }
 
+// 目标：meta.json 缺失但 transcript.json 还在时，仍算续上，旧对话不被覆盖。
+@(test)
+test_missing_meta_keeps_transcript :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-test-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	first := agent_new(home, true)
+	first.cfg = default_config(home, true)
+	append(&first.items, provider_note("keep me"))
+	testing.expect(t, save_transcript(&first, true))
+
+	second := agent_new(home, true)
+	resumed := prepare_headless_task(&second, "after damage", true)
+	testing.expect(t, resumed)
+	testing.expect_value(t, len(second.items), 2)
+	first_item, _ := object_of(second.items[0])
+	content, _ := obj_array(first_item, "content")
+	part, _ := object_of(content[0])
+	testing.expect_value(t, obj_string(part, "text", ""), "keep me")
+}
+
+// 目标：续上 headless 会话时，新任务会作为新消息接上去，而不是被丢掉。
+@(test)
+test_headless_resume_adds_task :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-test-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	first := agent_new(home, false)
+	first.cfg = default_config(home, false)
+	append(&first.items, provider_note("old"))
+	testing.expect(t, save_transcript(&first, true))
+	save_meta(&first)
+
+	second := agent_new(home, false)
+	resumed := prepare_headless_task(&second, "new task", true)
+	testing.expect(t, resumed)
+	testing.expect_value(t, len(second.items), 2)
+	last, _ := object_of(second.items[1])
+	content, _ := obj_array(last, "content")
+	part, _ := object_of(content[0])
+	testing.expect_value(t, obj_string(part, "text", ""), "new task")
+}
+
 // 目标：同一轮里连续采纳两次 transcript 编辑，不会把第一次编辑的 item 再重复一次。
 @(test)
 test_double_transcript_edit_no_duplicates :: proc(t: ^testing.T) {

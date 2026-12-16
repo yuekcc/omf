@@ -307,8 +307,7 @@ run :: proc(argv: []string) -> int {
 			return 1
 		}
 		agent.renderer = stderr_renderer()
-		// 与 Python 版一样：任务经 task.md 交给 run_headless，续上会话时不再重发。
-		code := run_headless(&agent, "", false)
+		code := run_headless(&agent, task, has_task)
 		if len(agent.meta.finish_summary) > 0 {
 			if code == 0 {
 				fmt.println(clean(agent.meta.finish_summary))
