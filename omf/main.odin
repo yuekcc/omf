@@ -48,10 +48,16 @@ clear_interrupt :: proc() {
 }
 
 install_interrupt_handler :: proc() {
-	previous := libc.signal(libc.SIGINT, on_sigint)
 	// SIG_ERR 才会失败；新进程拿到的"上一个处理程序"是 SIG_DFL，也就是 0。
+	previous := libc.signal(libc.SIGINT, on_sigint)
 	if cast(rawptr)previous == libc.SIG_ERR {
 		warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
+	}
+	when ODIN_OS == .Windows {
+		// Windows 的 Ctrl-C 是控制台事件，不走 signal(SIGINT)。
+		if !install_console_ctrl_handler() {
+			warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
+		}
 	}
 }
 
@@ -341,6 +347,12 @@ interactive_command :: proc(agent: ^Agent, text: string) -> (handled: bool, quit
 
 // run_interactive 是交互模式：一行一条消息，/开头的命令由本程序处理。
 run_interactive :: proc(agent: ^Agent) -> int {
+	when ODIN_OS == .Windows {
+		// Ctrl-C 要靠控制台事件送来；没有控制台时先绑一个。
+		if !ensure_console() {
+			warn("[omf] no console is available; Ctrl-C cannot reach this process")
+		}
+	}
 	resumed := start(agent)
 	agent.renderer = stdout_renderer()
 	renderer_banner(&agent.renderer, agent, resumed)
