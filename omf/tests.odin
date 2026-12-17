@@ -136,6 +136,48 @@ test_config_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, back_empty.workdir, "/tmp/home")
 }
 
+// 目标：全局 config.json 给新会话提供默认值，缺的字段保留内置默认值，
+// 交互/headless 的 max_turns 默认值仍然有效，坏文件回退到内置默认值。
+@(test)
+test_global_config_defaults :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	dir := join_path(temp, fmt.aprintf("config-{}", random_suffix(8)))
+	defer os.remove_all(dir)
+	make_dirs(dir)
+	path := join_path(dir, "config.json")
+
+	written := write_text(
+		path,
+		`{"model":"m1","api_base":"https://x/v1","bash_timeout_s":7,"max_turns":null}`,
+	)
+	testing.expect(t, written)
+	headless := new_session_config(path, "/tmp/work", false)
+	testing.expect_value(t, headless.model, "m1")
+	testing.expect_value(t, headless.api_base, "https://x/v1")
+	testing.expect_value(t, headless.bash_timeout_s, 7)
+	testing.expect_value(t, headless.request_timeout_s, 600)
+	testing.expect_value(t, headless.workdir, "/tmp/work")
+	testing.expect_value(t, headless.max_turns, 0)
+
+	// max_turns 没写时：headless 50，交互不限。
+	testing.expect(t, write_text(path, `{"model":"m2","workdir":"/global/work"}`))
+	headless = new_session_config(path, "/tmp/work", false)
+	testing.expect_value(t, headless.model, "m2")
+	testing.expect_value(t, headless.workdir, "/global/work")
+	testing.expect_value(t, headless.max_turns, 50)
+	interactive := new_session_config(path, "/tmp/work", true)
+	testing.expect_value(t, interactive.max_turns, 0)
+
+	// 文件不存在或坏掉时回退到内置默认值。
+	built_in := default_config("/tmp/work", false)
+	missing := new_session_config(join_path(dir, "missing.json"), "/tmp/work", false)
+	testing.expect_value(t, missing.model, built_in.model)
+	testing.expect(t, write_text(path, "not json"))
+	broken := new_session_config(path, "/tmp/work", false)
+	testing.expect_value(t, broken.model, built_in.model)
+}
+
 // 目标：format_commas 与 zero_pad 的输出和 Python 的格式化一致。
 @(test)
 test_format_helpers :: proc(t: ^testing.T) {

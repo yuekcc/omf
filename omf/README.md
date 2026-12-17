@@ -26,6 +26,29 @@ Windows 下默认用 `C:\Program Files\Git\bin\bash.exe` 来执行命令（存�
 否则退回 PATH 里的 `bash` / `sh`。
 任务写 `-` 表示从标准输入读。
 
+## 配置
+
+用户级默认配置放在 `$MINI_FREEHAND_HOME/config.json`（默认 `~/.freehand-mini/config.json`），可选。
+新建会话时先取内置默认值，再用这个文件覆盖，最后应用命令行上的 `--model` / `--api-base` / `--workdir`；
+生成的会话 `config.json` 是合并后的结果，之后改全局文件不会影响已有会话。
+
+```json
+{
+  "model": "deepseek-v4.1-flash",
+  "api_base": "http://127.0.0.1:8788/v1",
+  "api_key_env": "OPENAI_API_KEY",
+  "bash_timeout_s": 120,
+  "tool_output_max_chars": 40000,
+  "max_turns": null,
+  "request_timeout_s": 600,
+  "image_max_bytes": 4000000,
+  "status_line": true
+}
+```
+
+字段都可以省略，缺的用内置默认值。`max_turns: null` 表示不限；不写时 headless 默认 50，交互会话不限。
+文件不是合法 JSON 或不是对象时只在 stderr 提示一句，继续用内置默认值。
+
 测试（测试会故意不释放内存，所以关掉泄漏统计）：
 
 ```bash
@@ -41,7 +64,7 @@ odin check omf -vet
 | `agent.odin` | agent 循环、会话文件读写、transcript 采纳、状态行、meta |
 | `providers.odin` | Responses API 客户端（libcurl）、item 构造与回复解析、空调用补齐 |
 | `tools.odin` | bash 工具定义与执行、超时、输出截断 |
-| `session.odin` | 会话目录、config.json、`--sessions` / `-c` / `--resume` 的支持 |
+| `session.odin` | 会话目录、会话级 config.json 与 `$MINI_FREEHAND_HOME/config.json`、`--sessions` / `-c` / `--resume` 的支持 |
 | `skills.odin` | SKILL.md front matter、skills 查找顺序、system 提示词的 `## Environment` / `## Available skills` / memory 节、`/名称` 展开 |
 | `images.odin` | 消息里的图片路径识别、MIME 嗅探、`data:` URL |
 | `render.odin` | 朴素终端输出 |

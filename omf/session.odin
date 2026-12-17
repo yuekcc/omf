@@ -65,26 +65,25 @@ default_config :: proc(workdir: string, interactive: bool) -> Config {
 	}
 }
 
-// config_from_json 读 config.json：缺的字段用默认值补上，多余字段忽略。
-config_from_json :: proc(object: json.Object, home: string) -> Config {
-	workdir := obj_string(object, "workdir", home)
-	if workdir == "" {
-		workdir = home
-	}
-	config := default_config(workdir, false)
+// config_apply_json 把 JSON 对象里的字段覆盖到 config 上；缺的字段保留原值。
+config_apply_json :: proc(config: ^Config, object: json.Object) {
 	config.model = obj_string(object, "model", config.model)
 	config.api_base = obj_string(object, "api_base", config.api_base)
 	config.api_key = obj_string(object, "api_key", config.api_key)
 	config.api_key_env = obj_string(object, "api_key_env", config.api_key_env)
-	config.workdir = workdir
+	if workdir := obj_string(object, "workdir", ""); workdir != "" {
+		config.workdir = workdir
+	}
 	config.bash_timeout_s = int(obj_int(object, "bash_timeout_s", i64(config.bash_timeout_s)))
 	config.tool_output_max_chars = int(
 		obj_int(object, "tool_output_max_chars", i64(config.tool_output_max_chars)),
 	)
-	if !obj_is_null(object, "max_turns") {
-		config.max_turns = int(obj_int(object, "max_turns", i64(config.max_turns)))
-	} else if _, present := obj_get(object, "max_turns"); present {
-		config.max_turns = 0
+	if _, present := obj_get(object, "max_turns"); present {
+		if obj_is_null(object, "max_turns") {
+			config.max_turns = 0
+		} else {
+			config.max_turns = int(obj_int(object, "max_turns", i64(config.max_turns)))
+		}
 	}
 	config.request_timeout_s = int(obj_int(object, "request_timeout_s", i64(config.request_timeout_s)))
 	config.image_max_bytes = int(obj_int(object, "image_max_bytes", i64(config.image_max_bytes)))
@@ -98,6 +97,43 @@ config_from_json :: proc(object: json.Object, home: string) -> Config {
 	if config.image_max_bytes <= 0 {
 		config.image_max_bytes = 4_000_000
 	}
+}
+
+// config_from_json 读会话的 config.json：缺的字段用默认值补上，多余字段忽略。
+config_from_json :: proc(object: json.Object, home: string) -> Config {
+	workdir := obj_string(object, "workdir", home)
+	if workdir == "" {
+		workdir = home
+	}
+	config := default_config(workdir, false)
+	config_apply_json(&config, object)
+	return config
+}
+
+// global_config_path 是用户级默认配置：$MINI_FREEHAND_HOME/config.json。
+// 只影响新建的会话；老会话仍然用自己的 config.json。
+global_config_path :: proc() -> string {
+	return join_path(session_home(), "config.json")
+}
+
+// new_session_config 生成新会话的配置：内置默认值，叠加全局配置文件（存在时）。
+// 命令行上的 --model / --api-base / --workdir 由调用方在这之后覆盖。
+new_session_config :: proc(global_path: string, workdir: string, interactive: bool) -> Config {
+	config := default_config(workdir, interactive)
+	if !file_exists(global_path) {
+		return config
+	}
+	value, read_ok := read_json_file(global_path)
+	if !read_ok {
+		warn(fmt.aprintf("[omf] cannot parse {}; the built-in defaults are used", global_path))
+		return config
+	}
+	object, is_object := object_of(value)
+	if !is_object {
+		warn(fmt.aprintf("[omf] {} must be a JSON object; the built-in defaults are used", global_path))
+		return config
+	}
+	config_apply_json(&config, object)
 	return config
 }
 
@@ -210,7 +246,7 @@ session_create :: proc(cwd: string, interactive: bool) -> (path: string, ok: boo
 		warn("[omf] cannot write prompt.md in", path)
 		return path, false
 	}
-	defaults := default_config(absolute_path(cwd), interactive)
+	defaults := new_session_config(global_config_path(), absolute_path(cwd), interactive)
 	config_path := join_path(path, "config.json")
 	if _, written := write_json_file(config_path, config_to_json(defaults)); !written {
 		warn("[omf] cannot write config.json in", path)
