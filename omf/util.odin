@@ -20,13 +20,12 @@ now_unix :: proc "contextless" () -> f64 {
 	return f64(time.time_to_unix_nano(time.now())) / 1e9
 }
 
-// local_stamp 按本地时区格式化时间。
-// C 库的 localtime 不是线程安全的，这个程序是单线程的。
+// local_stamp 按本地时区格式化时间。用平台上的线程安全接口，ACP 的工作线程也会调用它。
 @(private)
 local_stamp :: proc(layout: string, at_unix: f64) -> string {
 	seconds := libc.time_t(i64(at_unix))
-	broken_down := libc.localtime(&seconds)
-	if broken_down == nil {
+	broken_down: libc.tm
+	if !local_time(&seconds, &broken_down) {
 		return ""
 	}
 	buf: [64]u8
@@ -35,7 +34,7 @@ local_stamp :: proc(layout: string, at_unix: f64) -> string {
 		cast([^]libc.char)&buf[0],
 		libc.size_t(len(buf)),
 		layout_c,
-		broken_down,
+		&broken_down,
 	)
 	if written == 0 {
 		return ""
