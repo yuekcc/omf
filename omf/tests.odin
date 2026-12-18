@@ -142,6 +142,29 @@ test_config_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, back_empty.workdir, "/tmp/home")
 }
 
+// 目标：思考强度默认是 max，能从 config.json 改，空值回退到 max；请求体带上 reasoning.effort。
+@(test)
+test_reasoning_effort :: proc(t: ^testing.T) {
+	config := default_config("/tmp/work", false)
+	testing.expect_value(t, config.reasoning_effort, "max")
+	body := provider_body(config, nil, tools_array(), "test")
+	reasoning, has_reasoning := obj_object(body, "reasoning")
+	testing.expect(t, has_reasoning)
+	testing.expect_value(t, obj_string(reasoning, "effort", ""), "max")
+
+	object := config_to_json(config)
+	object["reasoning_effort"] = json.String("low")
+	back := config_from_json(object, "/tmp/home")
+	testing.expect_value(t, back.reasoning_effort, "low")
+	object["reasoning_effort"] = json.String("")
+	back = config_from_json(object, "/tmp/home")
+	testing.expect_value(t, back.reasoning_effort, "max")
+	missing := config_to_json(config)
+	delete_key(&missing, "reasoning_effort")
+	back = config_from_json(missing, "/tmp/home")
+	testing.expect_value(t, back.reasoning_effort, "max")
+}
+
 // 目标：全局 config.json 给新会话提供默认值，缺的字段保留内置默认值，
 // 交互/headless 的 max_turns 默认值仍然有效，坏文件回退到内置默认值。
 @(test)

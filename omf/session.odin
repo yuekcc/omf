@@ -45,6 +45,7 @@ Config :: struct {
 	request_timeout_s:     int,
 	image_max_bytes:       int,
 	status_line:           bool,
+	reasoning_effort:      string,
 }
 
 // default_config 新建会话时的默认设置。headless 运行得有上限，人可以随时打断交互会话。
@@ -66,6 +67,7 @@ default_config :: proc(workdir: string, interactive: bool) -> Config {
 		request_timeout_s = 600,
 		image_max_bytes = 4_000_000,
 		status_line = true,
+		reasoning_effort = "max",
 	}
 }
 
@@ -93,6 +95,7 @@ config_apply_json :: proc(config: ^Config, object: json.Object) {
 	config.request_timeout_s = int(obj_int(object, "request_timeout_s", i64(config.request_timeout_s)))
 	config.image_max_bytes = int(obj_int(object, "image_max_bytes", i64(config.image_max_bytes)))
 	config.status_line = obj_bool(object, "status_line", config.status_line)
+	config.reasoning_effort = obj_string(object, "reasoning_effort", config.reasoning_effort)
 	if config.bash_timeout_s < 1 {
 		config.bash_timeout_s = 120
 	}
@@ -101,6 +104,9 @@ config_apply_json :: proc(config: ^Config, object: json.Object) {
 	}
 	if config.image_max_bytes <= 0 {
 		config.image_max_bytes = 4_000_000
+	}
+	if config.reasoning_effort == "" {
+		config.reasoning_effort = "max"
 	}
 }
 
@@ -148,7 +154,7 @@ new_session_config :: proc(global_path: string, workdir: string, interactive: bo
 // config_to_json 把 Config 写回 config.json 的形状。
 @(private)
 config_to_json :: proc(config: Config) -> json.Object {
-	object := new_object(11)
+	object := new_object(12)
 	object["model"] = json.String(config.model)
 	object["api_base"] = json.String(config.api_base)
 	object["api_key"] = json.String(config.api_key)
@@ -164,6 +170,7 @@ config_to_json :: proc(config: Config) -> json.Object {
 	object["request_timeout_s"] = json.Integer(config.request_timeout_s)
 	object["image_max_bytes"] = json.Integer(config.image_max_bytes)
 	object["status_line"] = json.Boolean(config.status_line)
+	object["reasoning_effort"] = json.String(config.reasoning_effort)
 	return object
 }
 

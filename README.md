@@ -39,7 +39,8 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
   "max_turns": null,
   "request_timeout_s": 600,
   "image_max_bytes": 4000000,
-  "status_line": true
+  "status_line": true,
+  "reasoning_effort": "max"
 }
 ```
 

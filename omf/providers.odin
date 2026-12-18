@@ -138,6 +138,30 @@ curl_progress_cb :: proc "c" (
 	return 0
 }
 
+// provider_body 组装一次 Responses API 请求的 JSON 体。
+@(private)
+provider_body :: proc(
+	config: Config,
+	items: []json.Value,
+	tools: json.Array,
+	instructions: string,
+) -> json.Object {
+	sendable := provider_sendable(items)
+	body := new_object(7)
+	body["model"] = json.String(config.model)
+	body["instructions"] = json.String(instructions)
+	body["input"] = array_value(sendable)
+	body["tools"] = json.Value(tools)
+	body["store"] = json.Boolean(false)
+	body["stream"] = json.Boolean(false)
+	if config.reasoning_effort != "" {
+		reasoning := new_object(1)
+		reasoning["effort"] = json.String(config.reasoning_effort)
+		body["reasoning"] = object_value(reasoning)
+	}
+	return body
+}
+
 // provider_call 发一次请求。失败时返回 Api_Error 与 false，调用方负责把它说给用户。
 @(private)
 provider_call :: proc(
@@ -148,14 +172,7 @@ provider_call :: proc(
 	token: string,
 	interrupt: ^u32 = nil,
 ) -> (json.Value, Api_Error, bool) {
-	sendable := provider_sendable(items)
-	body := new_object(6)
-	body["model"] = json.String(config.model)
-	body["instructions"] = json.String(instructions)
-	body["input"] = array_value(sendable)
-	body["tools"] = json.Value(tools)
-	body["store"] = json.Boolean(false)
-	body["stream"] = json.Boolean(false)
+	body := provider_body(config, items, tools, instructions)
 	payload := json_compact(body)
 	if payload == nil {
 		return nil, Api_Error{0, "the request body could not be encoded as JSON"}, false
