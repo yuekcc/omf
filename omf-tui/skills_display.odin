@@ -53,3 +53,23 @@ describe_skills :: proc(cwd: string) -> string {
 	}
 	return strings.to_string(builder)
 }
+
+// skills_banner 是交互会话开头展示的已加载 skill 名称清单。
+skills_banner :: proc(cwd: string) -> string {
+	builder := strings.builder_make()
+	strings.write_string(&builder, "[Skills]\n")
+	skills := omf.skills_list(cwd)
+	if len(skills) == 0 {
+		strings.write_string(&builder, "  (none)\n")
+		return strings.to_string(builder)
+	}
+	strings.write_string(&builder, "  ")
+	for skill, index in skills {
+		if index > 0 {
+			strings.write_string(&builder, ", ")
+		}
+		strings.write_string(&builder, skill.name)
+	}
+	strings.write_string(&builder, "\n")
+	return strings.to_string(builder)
+}

@@ -103,3 +103,23 @@ test_headless_resume_adds_task :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(text, "old"))
 	testing.expect(t, strings.contains(text, "new task"))
 }
+
+// 目标：交互会话开头的 skills 清单列出找到的 skill 名称。
+@(test)
+test_skills_banner :: proc(t: ^testing.T) {
+	home := test_home("omf-tui-test")
+	testing.expect(t, home != "")
+	defer os.remove_all(home)
+
+	skill_dir := filepath.join([]string{home, ".agents", "skills", "demo-skill"}, context.allocator) or_else ""
+	testing.expect(t, os.make_directory_all(skill_dir, os.Permissions_Read_All + {.Write_User}) == nil)
+	skill_file := filepath.join([]string{skill_dir, "SKILL.md"}, context.allocator) or_else ""
+	testing.expect(
+		t,
+		os.write_entire_file_from_string(skill_file, "---\nname: demo-skill\ndescription: demo\n---\n") ==
+		nil,
+	)
+	banner := skills_banner(home)
+	testing.expect(t, strings.has_prefix(banner, "[Skills]\n  "))
+	testing.expect(t, strings.contains(banner, "demo-skill"))
+}

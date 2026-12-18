@@ -163,6 +163,11 @@ renderer_banner :: proc(renderer: ^Renderer, agent: ^omf.Agent, resumed: bool) {
 	renderer_say(renderer, fmt.aprintf("transcript {}", omf.transcript_path(agent)))
 	renderer_say(renderer, "Type /quit to exit, /status for counters, /help for commands.")
 	renderer_say(renderer, "")
+	renderer_say(
+		renderer,
+		strings.trim_right(skills_banner(omf.agent_workdir(agent)), "\n"),
+	)
+	renderer_say(renderer, "")
 }
 
 // stdout_renderer 是交互模式的默认渲染器。
