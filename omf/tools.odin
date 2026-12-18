@@ -262,7 +262,8 @@ run_bash :: proc(
 
 	// 文件头就是 transcript 里会被去掉的那一行；先写下来，读的时候按长度切掉。
 	os.write_string(output_file, strings.concatenate({"$ ", command, "\n"}))
-	started_at := now_unix()
+	stopwatch: time.Stopwatch
+	time.stopwatch_start(&stopwatch)
 	process: os.Process
 	started := false
 	for shell in shell_candidates() {
@@ -301,14 +302,14 @@ run_bash :: proc(
 			state = reap_process(process)
 			break
 		}
-		if now_unix() - started_at >= f64(timeout_s) {
+		if time.stopwatch_duration(stopwatch) >= time.Duration(timeout_s) * time.Second {
 			killed = true
 			kill_process(process)
 			state = reap_process(process)
 			break
 		}
 	}
-	duration_s := now_unix() - started_at
+	duration_s := f64(time.stopwatch_duration(stopwatch)) / f64(time.Second)
 	close_file(output_file)
 
 	text := read_tool_output(output_file_path)
