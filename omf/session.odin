@@ -18,12 +18,11 @@ import "core:slice"
 import "core:strings"
 import "core:time"
 
-// 用户的会话都在这个目录名下，与 freehand-mini（Python 版）保持同名同结构，
-// 所以两个实现可以互相接着跑同一个会话。
+// 用户的会话都在这个目录名下，每个会话一个文件夹，可以随时查看、编辑、继续。
 @(private)
-HOME_ENV :: "MINI_FREEHAND_HOME"
+HOME_ENV :: "OMF_HOME"
 @(private)
-HOME_DIR_NAME :: ".freehand-mini"
+HOME_DIR_NAME :: ".omf"
 @(private)
 SESSIONS_DIR_NAME :: "sessions"
 
@@ -117,7 +116,7 @@ config_from_json :: proc(object: json.Object, home: string) -> Config {
 	return config
 }
 
-// global_config_path 是用户级默认配置：$MINI_FREEHAND_HOME/config.json。
+// global_config_path 是用户级默认配置：$OMF_HOME/config.json。
 // 只影响新建的会话；老会话仍然用自己的 config.json。
 @(private)
 global_config_path :: proc() -> string {
@@ -189,7 +188,7 @@ ensure_private_home :: proc(path: string) {
 	}
 }
 
-// session_home 是会话根目录：$MINI_FREEHAND_HOME（默认 ~/.freehand-mini），只对自己开放（0700）。
+// session_home 是会话根目录：$OMF_HOME（默认 ~/.omf），只对自己开放（0700）。
 @(private)
 session_home :: proc() -> string {
 	path: string
