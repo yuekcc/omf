@@ -322,11 +322,6 @@ session_write_task :: proc(dir: string, text: string) -> bool {
 	return true
 }
 
-// session_read_task 读会话的 task.md。
-session_read_task :: proc(dir: string) -> (string, bool) {
-	return read_text(join_path(dir, "task.md"))
-}
-
 // session_error_path 是崩溃时写诊断的位置。
 session_error_path :: proc(dir: string) -> string {
 	return join_path(dir, ".state", "last_error.txt")

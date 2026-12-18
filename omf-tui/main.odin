@@ -302,17 +302,13 @@ run :: proc(argv: []string) -> int {
 	defer intrinsics.atomic_store(&active_agent, nil)
 	if has_task {
 		task_text := strings.concatenate({task, "\n"})
-		if strings.trim_space(task) == "-" {
-			// 标准输入的内容就是一个减号：原样保存，读回来还是同一个任务。
-			task_text = task
-		}
 		if !omf.session_write_task(dir, task_text) {
 			return 1
 		}
 		renderer := new(Renderer)
 		renderer^ = stderr_renderer()
 		omf.agent_on_event(agent, renderer_event, renderer)
-		code := run_headless(agent, task, has_task)
+		code := run_headless(agent, task)
 		summary := omf.agent_finish_summary(agent)
 		if len(summary) > 0 {
 			if code == 0 {
@@ -368,17 +364,19 @@ run_interactive :: proc(agent: ^omf.Agent) -> int {
 		fmt.fprint(os.stdout, "> ")
 		line, read_error := bufio.reader_read_string(&reader, '\n')
 		at_end := read_error != nil
-		if at_end {
+		if at_end && len(strings.trim_space(line)) == 0 {
 			if omf.agent_interrupt_pending(agent) {
 				// 在提示符上按 Ctrl-C：清掉这一行，不结束会话。
 				omf.agent_clear_interrupt(agent)
 				fmt.println()
 				continue
 			}
-			if len(strings.trim_space(line)) == 0 {
-				fmt.println()
-				return 0
-			}
+			fmt.println()
+			return 0
+		}
+		// 读阻塞时按的 Ctrl-C 只清掉提示符上的一行，不能把接下来这条消息当成中断。
+		if omf.agent_interrupt_pending(agent) {
+			omf.agent_clear_interrupt(agent)
 		}
 		text := strings.trim_space(line)
 		if len(text) == 0 {
@@ -401,9 +399,16 @@ run_interactive :: proc(agent: ^omf.Agent) -> int {
 				omf.notify(agent, "[interrupted]")
 			case omf.STATUS_ERROR:
 				omf.agent_observe(agent, omf.Agent_Event{kind = .Error, text = result.summary})
-			case:
+			case omf.STATUS_DONE, omf.STATUS_REPLIED:
 				if len(strings.trim_space(result.summary)) > 0 {
 					omf.agent_observe(agent, omf.Agent_Event{kind = .Reply, text = result.summary})
+				}
+			case:
+				if len(strings.trim_space(result.summary)) > 0 {
+					omf.agent_observe(
+						agent,
+						omf.Agent_Event{kind = .Notice, text = fmt.aprintf("[harness] {}", result.summary)},
+					)
 				}
 			}
 		}

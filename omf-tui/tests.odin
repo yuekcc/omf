@@ -94,7 +94,7 @@ test_headless_resume_adds_task :: proc(t: ^testing.T) {
 	testing.expect(t, omf.save_transcript(&first, true))
 
 	second := omf.agent_new(home, false)
-	resumed := prepare_headless_task(&second, "new task", true)
+	resumed := prepare_headless_task(&second, "new task")
 	testing.expect(t, resumed)
 	testing.expect_value(t, len(second.items), 2)
 	data, read_error := os.read_entire_file(omf.transcript_path(&second), context.allocator)
