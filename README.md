@@ -1,9 +1,10 @@
 # omf (Oh-My-Freehand)
 
-一个最小的 coding agent，拆成两个 Odin 包：
+一个最小的 coding agent，拆成三个 Odin 包：
 
 - `omf`：agent SDK。负责 agent loop、会话目录、skills、bash 工具和 Responses API 客户端，不碰终端、不读命令行参数、不装信号处理程序。
 - `omf-tui`：命令行与交互入口。负责参数解析、交互循环、headless 运行、终端输出、Ctrl-C 和结果文件。
+- `omf-acp`：ACP（Agent Client Protocol）适配器，让 Zed 等支持 ACP 的编辑器通过 stdio 集成 omf。
 
 依赖只有 Odin 自带库（`core`）和 vendor 库。模型接口用 OpenAI Responses API，HTTP 请求走 `vendor:curl`（libcurl），不调用外部 `curl`。
 
@@ -18,6 +19,8 @@ odin build omf-tui -out:omf.exe         # 也可以 -o:speed
 ./omf.exe -c                            # 继续本目录最近的会话
 ./omf.exe --resume <会话 id 前缀> -p "继续"
 ./omf.exe --model X --api-base Y --workdir Z -p "..."   # 只对新建会话生效
+
+odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 ```
 
 默认端点 `http://127.0.0.1:8788/v1`，api_key 默认 `sk-1234`。设置了 `api_key_env`（默认 `OPENAI_API_KEY`）指向的环境变量时优先用它。Windows 上如果 `C:\Program Files\Git\bin\bash.exe` 存在就用它执行命令，否则用 PATH 里的 `bash` 或 `sh`。任务写 `-` 从标准输入读。
@@ -70,7 +73,14 @@ odin build omf-tui -out:omf.exe         # 也可以 -o:speed
 | `console_windows.odin` | Windows 控制台绑定（`AttachConsole` / `AllocConsole`）与控制台事件处理程序 |
 | `tests.odin` | TUI 侧的 `@(test)` 小测试：参数解析、渲染清洗、信号处理、headless 续会话 |
 
-依赖方向是单向的：`omf-tui` 导入 `omf`，`omf` 不引用 `omf-tui`，也不包含终端、信号或参数解析代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏；会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
+### `omf-acp`（ACP 适配器）
+
+| 文件 | 作用 |
+| --- | --- |
+| `main.odin` | stdio 上的 JSON-RPC 2.0 循环、`initialize` / `session/new` / `session/prompt` / `session/cancel`、把 SDK 事件翻译成 `session/update` |
+| `tests.odin` | ACP 侧的 `@(test)` 小测试：prompt 拼接、file URI、初始化结果、停止原因映射 |
+
+依赖方向是单向的：`omf-tui` 和 `omf-acp` 导入 `omf`，`omf` 不引用它们，也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏；会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
 
 ## SDK 宿主接口
 
@@ -82,6 +92,35 @@ odin build omf-tui -out:omf.exe         # 也可以 -o:speed
 - 中断由宿主发起：信号处理程序调用 `omf.agent_request_interrupt(&agent)`，循环检查 `omf.agent_interrupt_pending(&agent)`，下一轮前调用 `omf.agent_clear_interrupt(&agent)`。
 
 `omf` 包没有 `main`；编译检查 SDK 用 `odin check omf -vet -no-entry-point`。设置 `context.assertion_failure_proc`、写 `last_error.txt`、安装 Ctrl-C 处理程序都属于宿主。
+
+## ACP（Zed 集成）
+
+`omf-acp` 从标准输入读、往标准输出写，使用按行分隔的 JSON-RPC 2.0（ACP 协议 v1）。日志只写到 stderr。支持 `initialize`、`session/new`、`session/prompt`、`session/cancel`；每个 ACP 会话对应一个普通的 omf 会话目录（`$OMF_HOME/sessions/<id>/`），可以用 omf-tui 查看或继续。
+
+Zed 的 `settings.json` 示例：
+
+```json
+{
+  "agent_servers": {
+    "omf": {
+      "type": "custom",
+      "command": "/absolute/path/to/omf-acp.exe",
+      "args": ["--model", "deepseek-v4.1-flash", "--api-base", "http://127.0.0.1:8788/v1"],
+      "env": {}
+    }
+  }
+}
+```
+
+`--model` 和 `--api-base` 可省略，缺的从 `$OMF_HOME/config.json` 和内置默认值来；也可以写 `--model=...` / `--api-base=...`。模型配置和 `api_key_env`、`bash_timeout_s` 等都复用会话的 `config.json`。
+
+ACP 侧的行为：
+
+- `initialize` 声明协议 v1、`loadSession: false`、`promptCapabilities` 只支持文本（`image` / `audio` / `embeddedContext` 均为 `false`），不支持 MCP 和认证。
+- `session/prompt` 接受 `text`、`resource_link` 和内嵌文本 `resource`；`file://` URI 会转成本地路径，方便模型用 bash 读文件。
+- 助手文字作为 `agent_message_chunk` 发出；每次 bash 调用发一对 `tool_call` / `tool_call_update`，附带命令和截断后的输出。
+- `session/cancel` 通知调用 `omf.agent_request_interrupt`，被打断的回合以 `stopReason: "cancelled"` 应答；模型出错时返回 JSON-RPC 错误 `-32603`；`max_turns` 到达时返回 `max_turn_requests`。
+- 一个会话同一时间只跑一个 prompt；回合在工作线程里跑，主循环继续读输入以接收取消。
 
 ## 会话目录
 
@@ -128,7 +167,7 @@ odin build omf-tui -out:omf.exe         # 也可以 -o:speed
 
 - 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。不流式、不重试。
 - HTTP 请求走 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。中断请求通过 libcurl 的进度回调打断等待中的请求。
-- 内存：进程很短命，代码里都用默认分配器分配、不逐个释放；transcript 本来也一直留在内存里。跑测试要加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
+- 内存：代码里都用默认分配器分配、不逐个释放；`omf-tui` 进程很短命，`omf-acp` 常驻时内存随会话长度增长。跑测试要加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
 - Ctrl-C：宿主（`omf-tui`）用 C 库的 `signal` 或 Windows 的 `SetConsoleCtrlHandler` 调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。打断后照常补结果，把状态改回 idle，headless 退出码 130。提示符上按 Ctrl-C 只清掉当前这一行。Windows 交互模式下没有控制台时，先 `AttachConsole` 父进程的控制台，失败就 `AllocConsole` 新建一个并恢复原来的标准句柄。
 - 杀进程：超时或打断时 `os.process_kill` 只杀 shell 本身。要跑长时间任务，请自己 nohup 到后台并写日志。
 - 崩溃诊断：断言或越界失败时，宿主设置的断言处理程序先往 `.state/last_error.txt` 写一行诊断，然后按默认方式崩溃。
@@ -143,6 +182,8 @@ odin build omf-tui -out:omf.exe         # 也可以 -o:speed
 ```bash
 odin check omf -vet -no-entry-point
 odin check omf-tui -vet
+odin check omf-acp -vet
 odin test omf -define:ODIN_TEST_TRACK_MEMORY=false
 odin test omf-tui -define:ODIN_TEST_TRACK_MEMORY=false
+odin test omf-acp -define:ODIN_TEST_TRACK_MEMORY=false
 ```
