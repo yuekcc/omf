@@ -275,17 +275,25 @@ provider_digest :: proc(resp: json.Value) -> Digest {
 			role := obj_string(item, "role", "assistant")
 			message["role"] = json.String(role)
 			content := obj_array(item, "content") or_else json.Array(nil)
-			message["content"] = json.Value(content)
-			append(&digest.items, object_value(message))
+			normalized := make([dynamic]json.Value, 0, len(content))
 			for part_value in content {
 				part, is_part_object := object_of(part_value)
-				if !is_part_object {
+				if is_part_object && obj_string(part, "type") == "refusal" {
+					text := obj_string(part, "refusal", "")
+					strings.write_string(&builder, text)
+					converted := new_object(2)
+					converted["type"] = json.String("output_text")
+					converted["text"] = json.String(text)
+					append(&normalized, object_value(converted))
 					continue
 				}
-				if obj_string(part, "type") == "output_text" {
+				append(&normalized, part_value)
+				if is_part_object && obj_string(part, "type") == "output_text" {
 					strings.write_string(&builder, obj_string(part, "text", ""))
 				}
 			}
+			message["content"] = array_value(normalized)
+			append(&digest.items, object_value(message))
 		case "function_call":
 			call := new_object(5)
 			call["type"] = json.String("function_call")
@@ -304,6 +312,9 @@ provider_digest :: proc(resp: json.Value) -> Digest {
 					arguments = arguments,
 				},
 			)
+		case:
+			// reasoning 等其它 item 原样留在 transcript 里，下一次请求要带回。
+			append(&digest.items, element)
 		}
 	}
 	digest.text = strings.to_string(builder)
