@@ -2,9 +2,11 @@
 package main
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:bufio"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem/virtual"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -21,14 +23,40 @@ TOOL_OUTPUT_DISPLAY_LIMIT :: 20_000
 
 FILE_URI_PREFIX :: "file://"
 
-// Session 是一个 ACP 会话：一个 omf 会话目录加一个 agent。
+// Session 是一个 ACP 会话：只保留目录和并发状态，agent 每次 prompt 从磁盘重建，
+// 跑完就释放内存，空闲会话不占着整份 transcript。
 Session :: struct {
 	id:                   string,
 	dir:                  string,
-	agent:                omf.Agent,
+	mu:                   sync.Mutex,
+	agent:                ^omf.Agent,
 	busy:                 u32,
+	cancel_requested:     u32,
 	tool_seq:             int,
 	current_tool_call_id: string,
+}
+
+// active_session_dir 是当前线程正在跑的会话目录，断言失败时用它写 last_error.txt。
+@(thread_local)
+active_session_dir: string
+
+acp_assertion_failure :: proc(
+	prefix: string,
+	message: string,
+	loc: runtime.Source_Code_Location,
+) -> ! {
+	text := fmt.aprintf("{}: {} ({}:{}:{})", prefix, message, loc.file_path, loc.line, loc.column)
+	omf.warn(text)
+	if len(active_session_dir) > 0 {
+		path :=
+			filepath.join(
+				[]string{active_session_dir, ".state", "last_error.txt"},
+				context.temp_allocator,
+			) or_else
+			""
+		_ = os.write_entire_file(path, transmute([]byte)strings.concatenate({text, "\n"}))
+	}
+	runtime.default_assertion_failure_proc(prefix, message, loc)
 }
 
 // Prompt_Job 交给工作线程跑一轮 session/prompt，主循环继续读输入以便接收取消。
@@ -391,11 +419,8 @@ handle_new_session :: proc(id: json.Value, params: json.Object) {
 		id  = strings.clone(filepath.base(dir)),
 		dir = strings.clone(dir),
 	}
-	session.agent = omf.agent_new(session.dir, true)
-	omf.agent_on_event(&session.agent, acp_event_handler, session)
-	omf.start(&session.agent)
 	sessions[session.id] = session
-
+	active_session_dir = session.dir
 	result := make(json.Object, 1)
 	result["sessionId"] = json.String(session.id)
 	send_result(id, result)
@@ -423,6 +448,7 @@ handle_prompt :: proc(id: json.Value, params: json.Object) {
 		send_error(id, -32602, "a prompt is already running in this session")
 		return
 	}
+	intrinsics.atomic_store(&session.cancel_requested, 0)
 	intrinsics.atomic_store(&session.busy, 1)
 	job := new(Prompt_Job)
 	job^ = Prompt_Job {
@@ -434,15 +460,26 @@ handle_prompt :: proc(id: json.Value, params: json.Object) {
 	thread.create_and_start_with_data(job, prompt_worker, nil, .Normal, true)
 }
 
+request_session_cancel :: proc(session: ^Session) {
+	if intrinsics.atomic_load(&session.busy) == 0 {
+		return
+	}
+	sync.mutex_lock(&session.mu)
+	if session.agent != nil {
+		omf.agent_request_interrupt(session.agent)
+	} else {
+		intrinsics.atomic_store(&session.cancel_requested, 1)
+	}
+	sync.mutex_unlock(&session.mu)
+}
+
 cancel_session :: proc(params: json.Object) {
 	session_id := jstr(params, "sessionId")
 	session, found := sessions[session_id]
 	if !found {
 		return
 	}
-	if intrinsics.atomic_load(&session.busy) != 0 {
-		omf.agent_request_interrupt(&session.agent)
-	}
+	request_session_cancel(session)
 }
 
 prompt_stop_reason :: proc(status: string) -> string {
@@ -459,16 +496,62 @@ prompt_stop_reason :: proc(status: string) -> string {
 prompt_worker :: proc(data: rawptr) {
 	job := cast(^Prompt_Job)data
 	session := job.session
-	omf.agent_clear_interrupt(&session.agent)
-	result := omf.submit(&session.agent, job.text)
+	main_allocator := context.allocator
+	main_temp := context.temp_allocator
+
+	arena: virtual.Arena
+	arena_ok := false
+	defer {
+		sync.mutex_lock(&session.mu)
+		session.agent = nil
+		sync.mutex_unlock(&session.mu)
+		session.current_tool_call_id = ""
+		if arena_ok {
+			virtual.arena_destroy(&arena)
+		}
+		context.allocator = main_allocator
+		context.temp_allocator = main_temp
+		free(job)
+		intrinsics.atomic_store(&session.busy, 0)
+		intrinsics.atomic_sub(&active_prompts, 1)
+	}
+
+	active_session_dir = session.dir
+	if err := virtual.arena_init_growing(&arena); err != nil {
+		send_error(job.request_id, -32603, "cannot allocate memory for the session")
+		return
+	}
+	arena_ok = true
+	context.allocator = virtual.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+
+	agent := new(omf.Agent)
+	agent^ = omf.agent_new(session.dir, true)
+	omf.agent_on_event(agent, acp_event_handler, session)
+	sync.mutex_lock(&session.mu)
+	session.agent = agent
+	sync.mutex_unlock(&session.mu)
+	if intrinsics.atomic_load(&session.cancel_requested) != 0 {
+		omf.agent_request_interrupt(agent)
+	}
+	omf.start(agent)
+	result := omf.submit(agent, job.text)
 	if result.status == omf.STATUS_INTERRUPT {
-		omf.interrupted(&session.agent)
-	} else if result.status != omf.STATUS_ERROR && len(strings.trim_space(result.summary)) > 0 {
+		omf.interrupted(agent)
+		if len(session.current_tool_call_id) > 0 {
+			update := make(json.Object, 3)
+			update["sessionUpdate"] = json.String("tool_call_update")
+			update["toolCallId"] = json.String(session.current_tool_call_id)
+			update["status"] = json.String("failed")
+			send_update(session, update)
+			session.current_tool_call_id = ""
+		}
+	} else if (result.status == omf.STATUS_DONE || result.status == omf.STATUS_REPLIED) &&
+	   len(strings.trim_space(result.summary)) > 0 {
 		// 最后一轮回复没有经过 Reply 事件，直接作为助手消息发出去。
 		send_message_chunk(session, result.summary)
 	}
-	omf.agent_clear_interrupt(&session.agent)
-	intrinsics.atomic_store(&session.busy, 0)
+	omf.agent_clear_interrupt(agent)
 	if result.status == omf.STATUS_ERROR {
 		send_error(job.request_id, -32603, result.summary)
 	} else {
@@ -476,7 +559,6 @@ prompt_worker :: proc(data: rawptr) {
 		response["stopReason"] = json.String(prompt_stop_reason(result.status))
 		send_result(job.request_id, response)
 	}
-	intrinsics.atomic_sub(&active_prompts, 1)
 }
 
 // --- 输入 ---
@@ -557,9 +639,7 @@ run :: proc() {
 	}
 	// 输入关闭：打断还在跑的回合，等它们收尾再退出。
 	for _, session in sessions {
-		if intrinsics.atomic_load(&session.busy) != 0 {
-			omf.agent_request_interrupt(&session.agent)
-		}
+		request_session_cancel(session)
 	}
 	for intrinsics.atomic_load(&active_prompts) > 0 {
 		time.sleep(20 * time.Millisecond)
@@ -614,6 +694,7 @@ parse_cli :: proc(argv: []string) -> (run_server: bool, exit_code: int) {
 }
 
 main :: proc() {
+	context.assertion_failure_proc = acp_assertion_failure
 	should_run, exit_code := parse_cli(os.args[1:])
 	if !should_run {
 		os.exit(exit_code)
