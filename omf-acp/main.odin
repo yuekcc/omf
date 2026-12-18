@@ -148,18 +148,31 @@ send_update :: proc(session: ^Session, update: json.Object) {
 	write_message(message)
 }
 
+// text_chunk_update 构造一条带文本块的 session/update 载荷。
+text_chunk_update :: proc(session_update: string, text: string) -> json.Object {
+	content := make(json.Object, 2)
+	content["type"] = json.String("text")
+	content["text"] = json.String(text)
+	update := make(json.Object, 2)
+	update["sessionUpdate"] = json.String(session_update)
+	update["content"] = object_value(content)
+	return update
+}
+
 // send_message_chunk 把一段助手文字作为 agent_message_chunk 发给编辑器。
 send_message_chunk :: proc(session: ^Session, text: string) {
 	if len(text) == 0 {
 		return
 	}
-	content := make(json.Object, 2)
-	content["type"] = json.String("text")
-	content["text"] = json.String(text)
-	update := make(json.Object, 2)
-	update["sessionUpdate"] = json.String("agent_message_chunk")
-	update["content"] = object_value(content)
-	send_update(session, update)
+	send_update(session, text_chunk_update("agent_message_chunk", text))
+}
+
+// send_thought_chunk 把一段思考摘要作为 agent_thought_chunk 发给编辑器。
+send_thought_chunk :: proc(session: ^Session, text: string) {
+	if len(text) == 0 {
+		return
+	}
+	send_update(session, text_chunk_update("agent_thought_chunk", text))
 }
 
 // --- 内容解析 ---
@@ -374,6 +387,10 @@ acp_event_handler :: proc(user_data: rawptr, event: omf.Agent_Event) {
 		}
 		send_update(session, update)
 		session.current_tool_call_id = ""
+	case .Thought:
+		if len(strings.trim_space(event.text)) > 0 {
+			send_thought_chunk(session, event.text)
+		}
 	case .Reply:
 		if len(strings.trim_space(event.text)) > 0 {
 			send_message_chunk(session, event.text)

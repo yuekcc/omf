@@ -648,6 +648,30 @@ test_provider_digest_refusal_and_unknown :: proc(t: ^testing.T) {
 	testing.expect_value(t, obj_string(part, "type", ""), "output_text")
 }
 
+// 目标：provider_digest 从 reasoning item 里取出思考摘要，item 本身原样保留。
+// 方法：summary 放两段 summary_text，另加一段 content 里的 reasoning_text。
+@(test)
+test_provider_digest_reasoning_summary :: proc(t: ^testing.T) {
+	response := `{
+		"status": "completed",
+		"output": [
+			{"type": "reasoning", "id": "rs_1", "summary": [
+				{"type": "summary_text", "text": "先看文件"},
+				{"type": "summary_text", "text": "再跑测试"}
+			], "content": [
+				{"type": "reasoning_text", "text": "补一条"}
+			]}
+		]
+	}`
+	value, parse_error := json.parse_string(response, .JSON5, true)
+	testing.expect_value(t, parse_error, json.Error.None)
+	digest := provider_digest(value)
+	testing.expect_value(t, len(digest.items), 1)
+	testing.expect_value(t, item_type(digest.items[0]), "reasoning")
+	testing.expect_value(t, digest.thought, "先看文件\n再跑测试\n补一条")
+	testing.expect_value(t, digest.text, "")
+}
+
 // HTTP 桩：按顺序收下每个请求，回一个固定 JSON。
 @(private)
 Fake_Server :: struct {

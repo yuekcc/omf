@@ -31,12 +31,13 @@ Tool_Call :: struct {
 	arguments: string,
 }
 
-// Digest 是回复里值得留下的东西：要追加的 item、要执行的调用、给用户看的文字。
+// Digest 是回复里值得留下的东西：要追加的 item、要执行的调用、给用户看的文字、模型的思考摘要。
 @(private)
 Digest :: struct {
-	items: [dynamic]json.Value,
-	calls: [dynamic]Tool_Call,
-	text:  string,
+	items:   [dynamic]json.Value,
+	calls:   [dynamic]Tool_Call,
+	text:    string,
+	thought: string,
 }
 
 // --- 构造 item ---
@@ -280,6 +281,7 @@ provider_digest :: proc(resp: json.Value) -> Digest {
 		return digest
 	}
 	builder := strings.builder_make()
+	thought_builder := strings.builder_make()
 	for element in output {
 		item, is_object := object_of(element)
 		if !is_object {
@@ -329,13 +331,48 @@ provider_digest :: proc(resp: json.Value) -> Digest {
 					arguments = arguments,
 				},
 			)
+		case "reasoning":
+			// reasoning item 原样留在 transcript 里，下一次请求要带回；摘要另提取给宿主显示。
+			append(&digest.items, element)
+			provider_reasoning_text(&thought_builder, item)
 		case:
-			// reasoning 等其它 item 原样留在 transcript 里，下一次请求要带回。
+			// 其它 item 原样留在 transcript 里，下一次请求要带回。
 			append(&digest.items, element)
 		}
 	}
 	digest.text = strings.to_string(builder)
+	digest.thought = strings.to_string(thought_builder)
 	return digest
+}
+
+// provider_reasoning_text 从 reasoning item 里取出可显示的思考文本。
+// Responses API 用 summary[].type == "summary_text"；有些网关把明文放在 content[].type == "reasoning_text"。
+@(private)
+provider_reasoning_text :: proc(builder: ^strings.Builder, item: json.Object) {
+	for key in ([]string{"summary", "content"}) {
+		part_type := "summary_text"
+		if key == "content" {
+			part_type = "reasoning_text"
+		}
+		parts, has_parts := obj_array(item, key)
+		if !has_parts {
+			continue
+		}
+		for part_value in parts {
+			part, is_object := object_of(part_value)
+			if !is_object || obj_string(part, "type") != part_type {
+				continue
+			}
+			text := obj_string(part, "text", "")
+			if is_blank(text) {
+				continue
+			}
+			if strings.builder_len(builder^) > 0 {
+				strings.write_byte(builder, '\n')
+			}
+			strings.write_string(builder, text)
+		}
+	}
 }
 
 // answered_call_ids 收集已经有 function_call_output 的调用 id。

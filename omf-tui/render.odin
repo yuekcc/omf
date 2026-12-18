@@ -127,6 +127,8 @@ render_event :: proc(renderer: ^Renderer, event: omf.Agent_Event) {
 			}
 			renderer_say(renderer, "")
 		}
+	case .Thought:
+		// 思考摘要默认不打印；保持终端输出和以前一样。
 	case .Reply:
 		if renderer.show_reply {
 			text := strings.trim_space(event.text)

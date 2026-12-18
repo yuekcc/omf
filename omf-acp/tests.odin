@@ -78,3 +78,20 @@ test_prompt_stop_reason :: proc(t: ^testing.T) {
 	testing.expect_value(t, prompt_stop_reason(omf.STATUS_INTERRUPT), "cancelled")
 	testing.expect_value(t, prompt_stop_reason(omf.STATUS_MAX_TURNS), "max_turn_requests")
 }
+
+// 目标：思考摘要的 session/update 载荷是 agent_thought_chunk + text 内容块。
+@(test)
+test_text_chunk_update :: proc(t: ^testing.T) {
+	update := text_chunk_update("agent_thought_chunk", "先看文件")
+	kind, is_kind := update["sessionUpdate"].(json.String)
+	testing.expect(t, is_kind)
+	testing.expect_value(t, string(kind), "agent_thought_chunk")
+	content, is_object := update["content"].(json.Object)
+	testing.expect(t, is_object)
+	content_type, is_type := content["type"].(json.String)
+	testing.expect(t, is_type)
+	testing.expect_value(t, string(content_type), "text")
+	text, is_text := content["text"].(json.String)
+	testing.expect(t, is_text)
+	testing.expect_value(t, string(text), "先看文件")
+}

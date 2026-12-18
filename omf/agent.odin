@@ -60,6 +60,7 @@ Event_Kind :: enum {
 	Model_Call,
 	Tool_Start,
 	Tool_End,
+	Thought,
 	Reply,
 	Notice,
 	Error,
@@ -584,6 +585,10 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			return Turn_Result{status = STATUS_ERROR, summary = failure_text(api_error)}
 		}
 		digest := provider_digest(resp)
+		if !is_blank(digest.thought) {
+			// 思考摘要无论后面有没有工具调用都发出去，宿主要不要显示自己决定。
+			agent_observe(agent, Agent_Event{kind = .Thought, text = digest.thought, turn = agent.meta.turn})
+		}
 		response_status := ""
 		if response, is_object := object_of(resp); is_object {
 			response_status = obj_string(response, "status", "")
