@@ -1,11 +1,15 @@
 // 几个不依赖网络和终端的小测试：跑 `odin test omf`。
 package omf
 
+import "base:intrinsics"
 import "core:encoding/json"
+import "core:net"
 import "core:os"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "core:thread"
+import "core:time"
 
 // 目标：provider_digest 从一次回复里取出 item、调用和助手文字。
 // 方法：喂一段 Responses API 形状的 JSON，检查三样东西。
@@ -509,4 +513,90 @@ write_transcript_labels :: proc(path: string, labels: []string) {
 	}
 	document["items"] = array_value(items)
 	_, _ = write_json_file(path, document)
+}
+
+// Hang_Server 是一个只接受连接、不回复的本地 HTTP 桩。
+@(private)
+Hang_Server :: struct {
+	sock: net.TCP_Socket,
+	done: u32,
+}
+
+@(private)
+serve_hang :: proc(data: rawptr) {
+	server := cast(^Hang_Server)data
+	client, _, accept_error := net.accept_tcp(server.sock)
+	if accept_error != nil {
+		return
+	}
+	for intrinsics.atomic_load(&server.done) == 0 {
+		time.sleep(20 * time.Millisecond)
+	}
+	net.close(client)
+}
+
+@(private)
+interrupt_after :: proc(data: rawptr) {
+	agent := cast(^Agent)data
+	time.sleep(150 * time.Millisecond)
+	agent_request_interrupt(agent)
+}
+
+// 目标：模型请求等待回复时，中断请求能让 libcurl 立刻返回 interrupted。
+@(test)
+test_interrupt_aborts_provider_call :: proc(t: ^testing.T) {
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+
+	server := Hang_Server{sock = server_sock}
+	agent: Agent
+	config := default_config("/tmp", false)
+	config.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	config.request_timeout_s = 2
+
+	server_thread := thread.create_and_start_with_data(&server, serve_hang)
+	interrupt_thread := thread.create_and_start_with_data(&agent, interrupt_after)
+	started := now_unix()
+	_, api_error, ok := provider_call(config, nil, tools_array(), "test", "", &agent.interrupt)
+	elapsed := now_unix() - started
+	intrinsics.atomic_store(&server.done, 1)
+	thread.join(interrupt_thread)
+	thread.join(server_thread)
+	thread.destroy(interrupt_thread)
+	thread.destroy(server_thread)
+	net.close(server_sock)
+
+	testing.expect(t, !ok)
+	testing.expect_value(t, api_error.body, "interrupted")
+	testing.expect(t, elapsed < 1.5)
+}
+
+// 目标：正在跑的 bash 命令能被中断请求停掉，不必等它跑完或超时。
+@(test)
+test_interrupt_stops_bash :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-test-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+	agent := agent_new(home, false)
+	agent.cfg = default_config(workdir, false)
+	agent.cfg.bash_timeout_s = 10
+	args_value, parse_error := json.parse_string(`{"command": "sleep 5"}`, .JSON5, true)
+	testing.expect_value(t, parse_error, json.Error.None)
+
+	interrupt_thread := thread.create_and_start_with_data(&agent, interrupt_after)
+	started := now_unix()
+	_, was_interrupted := run_bash(&agent, args_value, 1)
+	elapsed := now_unix() - started
+	thread.join(interrupt_thread)
+	thread.destroy(interrupt_thread)
+
+	testing.expect(t, was_interrupted)
+	testing.expect(t, elapsed < 3)
 }
