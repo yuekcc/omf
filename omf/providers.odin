@@ -2,8 +2,9 @@
 //
 // transcript 保留 API 自己的 item 格式，所以模型在 transcript.json 里看到和改的就是发出去的东西。
 // 不流式、不重试：一个请求一个回复。
-package main
+package omf
 
+import "base:intrinsics"
 import "base:runtime"
 import c "core:c/libc"
 import "core:encoding/json"
@@ -12,15 +13,18 @@ import "core:strings"
 import "vendor:curl"
 
 // image_part_name 是提示词里对一张图片的称呼，用来替换 {image_part}。
+@(private)
 IMAGE_PART_NAME :: "an input_image part"
 
 // Api_Error 是接口返回的错误，或者根本没有回复（status 为 0）。
+@(private)
 Api_Error :: struct {
 	status: int,
 	body:   string,
 }
 
 // Tool_Call 是模型要求执行的一次工具调用。
+@(private)
 Tool_Call :: struct {
 	call_id:   string,
 	name:      string,
@@ -28,6 +32,7 @@ Tool_Call :: struct {
 }
 
 // Digest 是回复里值得留下的东西：要追加的 item、要执行的调用、给用户看的文字。
+@(private)
 Digest :: struct {
 	items: [dynamic]json.Value,
 	calls: [dynamic]Tool_Call,
@@ -37,6 +42,7 @@ Digest :: struct {
 // --- 构造 item ---
 
 // provider_user 建一条用户消息；图片是已经做好的 input_image part。
+@(private)
 provider_user :: proc(text: string, images: []json.Value) -> json.Value {
 	content := new_array(1 + len(images))
 	append(&content, object_value(new_object_with_text("input_text", text)))
@@ -51,6 +57,7 @@ provider_user :: proc(text: string, images: []json.Value) -> json.Value {
 }
 
 // provider_note 建一条 developer 消息，用来告诉模型框架层面的事（状态行、被改过的 transcript）。
+@(private)
 provider_note :: proc(text: string) -> json.Value {
 	content := new_array(1)
 	append(&content, object_value(new_object_with_text("input_text", text)))
@@ -62,6 +69,7 @@ provider_note :: proc(text: string) -> json.Value {
 }
 
 // provider_tool_result 把一次工具的结果挂回对应的 call_id。
+@(private)
 provider_tool_result :: proc(call_id: string, output: string) -> json.Value {
 	result := new_object(3)
 	result["type"] = json.String("function_call_output")
@@ -70,6 +78,7 @@ provider_tool_result :: proc(call_id: string, output: string) -> json.Value {
 	return object_value(result)
 }
 
+@(private)
 new_object_with_text :: proc(kind, text: string) -> json.Object {
 	part := new_object(2)
 	part["type"] = json.String(kind)
@@ -80,6 +89,7 @@ new_object_with_text :: proc(kind, text: string) -> json.Object {
 // --- 请求 ---
 
 // provider_sendable 回传输出 item 时去掉 id：store=false 下没有任何东西能引用它们。
+@(private)
 provider_sendable :: proc(items: []json.Value) -> [dynamic]json.Value {
 	out := make([dynamic]json.Value, 0, len(items))
 	for item in items {
@@ -96,11 +106,13 @@ provider_sendable :: proc(items: []json.Value) -> [dynamic]json.Value {
 }
 
 // Curl_Sink 收集响应体。libcurl 的回调没有 Odin 的 context，所以回调里要用默认 context。
+@(private)
 Curl_Sink :: struct {
 	buffer: [dynamic]u8,
 }
 
 // curl_write_cb 把收到的字节追加到 Curl_Sink。
+@(private)
 curl_write_cb :: proc "c" (buffer: [^]byte, size, count: c.size_t, userdata: rawptr) -> c.size_t {
 	context = runtime.default_context()
 	sink := cast(^Curl_Sink)userdata
@@ -109,27 +121,32 @@ curl_write_cb :: proc "c" (buffer: [^]byte, size, count: c.size_t, userdata: raw
 	return c.size_t(total)
 }
 
-// curl_progress_cb 让用户按 Ctrl-C 时能打断一个正在等待的请求。
+// curl_progress_cb 让宿主的中断请求能打断一个正在等待的请求。
+// userdata 指向调用方持有的中断标志。
+@(private)
 curl_progress_cb :: proc "c" (
-	_: rawptr,
+	userdata: rawptr,
 	dl_total: curl.off_t,
 	dl_now: curl.off_t,
 	ul_total: curl.off_t,
 	ul_now: curl.off_t,
 ) -> c.int {
-	if interrupt_pending() {
+	flag := cast(^u32)userdata
+	if flag != nil && intrinsics.atomic_load(flag) != 0 {
 		return 1 // 非零表示中止传输，libcurl 会返回 CURLE_ABORTED_BY_CALLBACK。
 	}
 	return 0
 }
 
 // provider_call 发一次请求。失败时返回 Api_Error 与 false，调用方负责把它说给用户。
+@(private)
 provider_call :: proc(
 	config: Config,
 	items: []json.Value,
 	tools: json.Array,
 	instructions: string,
 	token: string,
+	interrupt: ^u32 = nil,
 ) -> (json.Value, Api_Error, bool) {
 	sendable := provider_sendable(items)
 	body := new_object(6)
@@ -174,6 +191,7 @@ provider_call :: proc(
 	curl.easy_setopt(handle, .WRITEFUNCTION, curl_write_cb)
 	curl.easy_setopt(handle, .WRITEDATA, &sink)
 	curl.easy_setopt(handle, .NOPROGRESS, c.long(0))
+	curl.easy_setopt(handle, .XFERINFODATA, interrupt)
 	curl.easy_setopt(handle, .XFERINFOFUNCTION, curl_progress_cb)
 	curl.easy_setopt(handle, .TIMEOUT_MS, c.long(config.request_timeout_s * 1000))
 	curl.easy_setopt(handle, .FOLLOWLOCATION, c.long(1))
@@ -181,7 +199,7 @@ provider_call :: proc(
 
 	code := curl.easy_perform(handle)
 	if code != .E_OK {
-		if interrupt_pending() {
+		if interrupt != nil && intrinsics.atomic_load(interrupt) != 0 {
 			return nil, Api_Error{0, "interrupted"}, false
 		}
 		reason := string(curl.easy_strerror(code))
@@ -194,6 +212,7 @@ provider_call :: proc(
 }
 
 // parse_response 把 HTTP 状态码和响应体变成回复对象、错误和是否成功。
+@(private)
 parse_response :: proc(http_code: int, raw_bytes: string) -> (json.Value, Api_Error, bool) {
 	raw := repair_utf8(raw_bytes)
 	if http_code >= 400 {
@@ -218,6 +237,7 @@ parse_response :: proc(http_code: int, raw_bytes: string) -> (json.Value, Api_Er
 }
 
 // head_of 取字符串的前 n 个字节，但不切在 UTF-8 字符中间。
+@(private)
 head_of :: proc(text: string, n: int) -> string {
 	if len(text) <= n {
 		return text
@@ -228,6 +248,7 @@ head_of :: proc(text: string, n: int) -> string {
 // --- 解析回复 ---
 
 // provider_digest 从一次回复里取出要留下的 item、要执行的调用和助手文字。
+@(private)
 provider_digest :: proc(resp: json.Value) -> Digest {
 	digest := Digest {
 		items = make([dynamic]json.Value, 0, 4),
@@ -290,6 +311,7 @@ provider_digest :: proc(resp: json.Value) -> Digest {
 }
 
 // answered_call_ids 收集已经有 function_call_output 的调用 id。
+@(private)
 answered_call_ids :: proc(items: []json.Value) -> map[string]bool {
 	answered := make(map[string]bool, 8)
 	for item in items {
@@ -304,6 +326,7 @@ answered_call_ids :: proc(items: []json.Value) -> map[string]bool {
 }
 
 // provider_open_calls 找出还没有结果的调用：进程被打断时它们需要补一个错误结果。
+@(private)
 provider_open_calls :: proc(items: []json.Value) -> [dynamic]string {
 	answered := answered_call_ids(items)
 	open := make([dynamic]string, 0, 2)
@@ -325,6 +348,7 @@ provider_open_calls :: proc(items: []json.Value) -> [dynamic]string {
 
 // provider_pair_calls 给每个没有结果的调用就地补一条错误结果，让下一次请求是合法的。
 // 返回值是补了多少个。
+@(private)
 provider_pair_calls :: proc(items: ^[dynamic]json.Value, text: string) -> int {
 	have := answered_call_ids(items^[:])
 	out := make([dynamic]json.Value, 0, len(items^) + 4)

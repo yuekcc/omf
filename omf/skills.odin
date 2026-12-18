@@ -3,26 +3,27 @@
 // 一个 skill 就是一个目录里的 SKILL.md，开头用 front matter 写 name: 和 description:（Agent Skills 格式）。
 // 先找用户自己的，再找项目的，同名的后者覆盖前者。进上下文的只有名字、描述和路径：
 // 文件在任务匹配时才读，所以一个很长的 skill 在用到之前不占上下文。
-package main
+package omf
 
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
+@(private)
 PROJECT_FILES := [?]string{"AGENTS.md", "CLAUDE.md"}
+@(private)
 SKILL_FILE_NAME :: "SKILL.md"
+@(private)
 SKILL_TEXT_LIMIT :: 8000
+@(private)
 DESCRIPTION_LIMIT :: 500
 
-// SKILL_PROMPT_INTRO 是 <available_skills> 块的开场白，和 ap 的提示词一致（只把 read_file 改成 bash）。
+// SKILL_PROMPT_INTRO 是 <available_skills> 块的开场白。
+@(private)
 SKILL_PROMPT_INTRO :: `If a skill in <available_skills> applies to the current task, read its SKILL.md first with bash using the path in <location>. Then do the steps in the skill. If more than one skill applies, select the most accurate one. If no skill applies, do not read a skill. The skill can give a relative path. Make an absolute path from the directory of that SKILL.md before you use it.
 
 The user can also start a skill with /<skill_name>. If <skill_name> matches the name of a skill exactly, use that skill in the same way.`
-
-// NO_SKILLS_NOTE 是 --skills 找不到 skill 时的那行说明。
-NO_SKILLS_NOTE :: "No skills. A skill is a directory with a SKILL.md that opens with " +
-	"`name:` and `description:`, in:\n"
 
 // Skill 是清单里的一条：上下文里只放名字、描述和路径。
 Skill :: struct {
@@ -33,6 +34,7 @@ Skill :: struct {
 }
 
 // git_root 从 cwd 向上找仓库根（有 .git 的那一级，worktree 的 .git 文件也算）。
+@(private)
 git_root :: proc(cwd: string) -> (string, bool) {
 	dir := absolute_path(cwd)
 	for {
@@ -50,6 +52,7 @@ git_root :: proc(cwd: string) -> (string, bool) {
 
 // front_matter 读 SKILL.md 开头两条 --- 之间的 `key: value`。
 // 值可以带引号，也可以写在 `>` 或 `|` 后面的缩进行里；只认这几行，别的 YAML 不读。
+@(private)
 front_matter :: proc(text: string) -> map[string]string {
 	out := make(map[string]string, 4)
 	lines := strings.split_lines(text)
@@ -91,7 +94,8 @@ front_matter :: proc(text: string) -> map[string]string {
 	return out
 }
 
-// trim_quotes 去掉两端的一种引号，对应 Python 的 str.strip("\"'").
+// trim_quotes 去掉两端的引号。
+@(private)
 trim_quotes :: proc(text: string) -> string {
 	start := 0
 	end := len(text)
@@ -104,7 +108,8 @@ trim_quotes :: proc(text: string) -> string {
 	return text[start:end]
 }
 
-// collapse_spaces 把连续空白压成一个空格，对应 Python 的 " ".join(s.split())。
+// collapse_spaces 把连续空白压成一个空格。
+@(private)
 collapse_spaces :: proc(text: string) -> string {
 	builder := strings.builder_make_len_cap(0, len(text))
 	pending_space := false
@@ -124,6 +129,7 @@ collapse_spaces :: proc(text: string) -> string {
 
 // model_invocation_allowed 读 disable-model-invocation：设成 true/yes/1 的 skill
 // 仍然能由人用 /名称 调用，但不进模型的上下文。
+@(private)
 model_invocation_allowed :: proc(value: string) -> bool {
 	lower := strings.to_lower(value, context.temp_allocator)
 	return lower != "true" && lower != "yes" && lower != "1"
@@ -154,6 +160,7 @@ skill_dirs :: proc(cwd: string) -> []string {
 }
 
 // path_in_list 报告列表里有没有这个路径。
+@(private)
 path_in_list :: proc(paths: []string, path: string) -> bool {
 	for candidate in paths {
 		if equal_path(candidate, path) {
@@ -164,6 +171,7 @@ path_in_list :: proc(paths: []string, path: string) -> bool {
 }
 
 // read_skill 读一个 SKILL.md 目录项；不是合法的 skill 时返回 false。
+@(private)
 read_skill :: proc(root: string, entry_name: string) -> (Skill, bool) {
 	path := join_path(root, entry_name, SKILL_FILE_NAME)
 	text, ok := read_text(path)
@@ -226,6 +234,7 @@ skills_list :: proc(cwd: string) -> []Skill {
 }
 
 // parent_dir 返回上一级目录；已经在根上时返回空串。
+@(private)
 parent_dir :: proc(path: string) -> string {
 	parent := filepath.dir(path)
 	if equal_path(parent, path) {
@@ -235,6 +244,7 @@ parent_dir :: proc(path: string) -> string {
 }
 
 // project_files 是仓库根到 cwd 之间的 AGENTS.md（或 CLAUDE.md），从外往里。
+@(private)
 project_files :: proc(cwd: string) -> []string {
 	resolved := absolute_path(cwd)
 	root := resolved
@@ -266,7 +276,8 @@ project_files :: proc(cwd: string) -> []string {
 	return found[:]
 }
 
-// platform_name 是提示词 `## Environment` 里的 OS 名，和 ap 一致。
+// platform_name 是提示词 `## Environment` 里的 OS 名。
+@(private)
 platform_name :: proc() -> string {
 	when ODIN_OS == .Windows {
 		return "Windows"
@@ -280,6 +291,7 @@ platform_name :: proc() -> string {
 }
 
 // environment_section 是 system prompt 里的 `## Environment` 节。
+@(private)
 environment_section :: proc(cwd: string) -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "## Environment\n\n")
@@ -296,6 +308,7 @@ environment_section :: proc(cwd: string) -> string {
 
 // skills_prompt_block 是 `## Available skills` 节的内容：开场白加 <available_skills> 块。
 // 没有可告知的 skill 时返回空串，这一节就不出现。
+@(private)
 skills_prompt_block :: proc(cwd: string) -> string {
 	b := strings.builder_make()
 	wrote_any := false
@@ -321,7 +334,8 @@ skills_prompt_block :: proc(cwd: string) -> string {
 	return strings.to_string(b)
 }
 
-// global_memory 是人共享的全局 AGENTS.md：~/.agents/AGENTS.md，和 ap 一致。
+// global_memory 是人共享的全局 AGENTS.md：~/.agents/AGENTS.md。
+@(private)
 global_memory :: proc() -> (string, bool) {
 	home, ok := user_home()
 	if !ok {
@@ -334,8 +348,9 @@ global_memory :: proc() -> (string, bool) {
 	return read_text(path)
 }
 
-// prompt_sections 是拼在 system prompt 末尾的各节，顺序与 ap --print-system-prompt 一致：
+// prompt_sections 是拼在 system prompt 末尾的各节，顺序如下：
 // 环境、可用技能、全局记忆、项目记忆。没有内容的节不出现。
+@(private)
 prompt_sections :: proc(cwd: string) -> []string {
 	sections := make([dynamic]string, 0, 8)
 	append(&sections, environment_section(cwd))
@@ -364,7 +379,8 @@ prompt_sections :: proc(cwd: string) -> []string {
 }
 
 // build_system_prompt 拼出完整的 system prompt：prompt.md 正文加 `## Tools`，再加各个分节，
-// 切分与空行跟 ap --print-system-prompt 的输出一致。
+// 各节之间空一行。
+@(private)
 build_system_prompt :: proc(base, cwd: string) -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, base)
@@ -410,49 +426,4 @@ expand_skill :: proc(cwd: string, text: string) -> (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// describe_skills 是 --skills 与 /skills 的输出：找到的 skill 和去哪找。
-describe_skills :: proc(cwd: string) -> string {
-	skills := skills_list(cwd)
-	dirs := skill_dirs(cwd)
-	builder := strings.builder_make()
-	if len(skills) == 0 {
-		strings.write_string(
-			&builder,
-			NO_SKILLS_NOTE,
-		)
-		for dir in dirs {
-			strings.write_string(&builder, fmt.aprintf("  {}\n", dir))
-		}
-		return strings.to_string(builder)
-	}
-	hidden := make([dynamic]string, 0, 2)
-	for skill in skills {
-		description := skill.description
-		if description == "" {
-			description = "(no description)"
-		}
-		strings.write_string(
-			&builder,
-			fmt.aprintf("{}: {}  ({})\n", skill.name, description, skill.path),
-		)
-		if !skill.model_invocation {
-			append(&hidden, skill.name)
-		}
-	}
-	strings.write_string(&builder, "\nLooked for in:\n")
-	for dir in dirs {
-		strings.write_string(&builder, fmt.aprintf("  {}\n", dir))
-	}
-	if len(hidden) > 0 {
-		strings.write_string(
-			&builder,
-			fmt.aprintf(
-				"Not offered to the model ({}): disable-model-invocation is set.\n",
-				strings.join(hidden[:], ", "),
-			),
-		)
-	}
-	return strings.to_string(builder)
 }

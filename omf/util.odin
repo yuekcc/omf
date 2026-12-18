@@ -2,7 +2,7 @@
 //
 // 内存约定：整个进程的生命周期很短，且 transcript 本来就要一直留在内存里，所以这里
 // 一律用默认分配器（堆）分配、不逐个释放。每个进程退出时由操作系统回收。
-package main
+package omf
 
 import "core:c/libc"
 import "core:crypto/hash"
@@ -14,13 +14,15 @@ import "core:strings"
 import "core:time"
 import "core:unicode/utf8"
 
-// now_unix 返回 Unix 时间，单位秒，对应 Python 的 time.time()。
+// now_unix 返回 Unix 时间，单位秒。
+@(private)
 now_unix :: proc "contextless" () -> f64 {
 	return f64(time.time_to_unix_nano(time.now())) / 1e9
 }
 
-// local_stamp 按本地时区格式化时间，对应 Python 的 time.strftime()。
+// local_stamp 按本地时区格式化时间。
 // C 库的 localtime 不是线程安全的，这个程序是单线程的。
+@(private)
 local_stamp :: proc(layout: string, at_unix: f64) -> string {
 	seconds := libc.time_t(i64(at_unix))
 	broken_down := libc.localtime(&seconds)
@@ -42,6 +44,7 @@ local_stamp :: proc(layout: string, at_unix: f64) -> string {
 }
 
 // format_commas 给整数加千位分隔符：1234567 -> "1,234,567"。
+@(private)
 format_commas :: proc(value: i64) -> string {
 	digits := fmt.aprintf("{}", value)
 	if len(digits) == 0 {
@@ -70,12 +73,14 @@ format_commas :: proc(value: i64) -> string {
 	return strings.to_string(builder)
 }
 
-// round_1 保留一位小数，对应 Python 的 round(x, 1)。
+// round_1 保留一位小数。
+@(private)
 round_1 :: proc(value: f64) -> f64 {
 	return f64(i64(value * 10 + 0.5)) / 10
 }
 
 // read_bytes 读整个文件；失败时返回 false，不返回部分内容。
+@(private)
 read_bytes :: proc(path: string) -> ([]byte, bool) {
 	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
@@ -86,6 +91,7 @@ read_bytes :: proc(path: string) -> ([]byte, bool) {
 
 // read_text 读整个文件，把非法 UTF-8 换成替换字符：工具输出常常不是合法 UTF-8，
 // 而 transcript 必须能编码成合法 JSON 发出去。
+@(private)
 read_text :: proc(path: string) -> (string, bool) {
 	data, ok := read_bytes(path)
 	if !ok {
@@ -94,7 +100,7 @@ read_text :: proc(path: string) -> (string, bool) {
 	return repair_utf8(string(data)), true
 }
 
-// repair_utf8 把非法 UTF-8 字节换成 U+FFFD，对应 Python 的 errors="replace"。
+// repair_utf8 把非法 UTF-8 字节换成 U+FFFD。
 repair_utf8 :: proc(text: string) -> string {
 	if utf8.valid_string(text) {
 		return text
@@ -107,6 +113,7 @@ repair_utf8 :: proc(text: string) -> string {
 }
 
 // write_bytes_atomic 先写临时文件再改名，让读的一方永远看不到半截文件。
+@(private)
 write_bytes_atomic :: proc(path: string, data: []byte) -> bool {
 	tmp := strings.concatenate({path, ".tmp"})
 	if err := os.write_entire_file(tmp, data); err != nil {
@@ -120,21 +127,25 @@ write_bytes_atomic :: proc(path: string, data: []byte) -> bool {
 }
 
 // write_text 覆盖写一个文件。
+@(private)
 write_text :: proc(path: string, text: string) -> bool {
 	return os.write_entire_file(path, transmute([]byte)text) == nil
 }
 
 // file_exists 报告有没有这个普通文件。
+@(private)
 file_exists :: proc(path: string) -> bool {
 	return os.is_file(path)
 }
 
 // dir_exists 报告有没有这个目录。
+@(private)
 dir_exists :: proc(path: string) -> bool {
 	return os.is_directory(path)
 }
 
 // make_dirs 建目录，已存在也算成功。
+@(private)
 make_dirs :: proc(path: string) -> bool {
 	if path == "" {
 		return false
@@ -146,6 +157,7 @@ make_dirs :: proc(path: string) -> bool {
 }
 
 // file_size 返回文件字节数；读不到时返回 false。
+@(private)
 file_size :: proc(path: string) -> (i64, bool) {
 	info, err := os.stat(path, context.temp_allocator)
 	if err != nil {
@@ -155,11 +167,13 @@ file_size :: proc(path: string) -> (i64, bool) {
 }
 
 // join_path 拼接路径片段。
+@(private)
 join_path :: proc(parts: ..string) -> string {
 	return filepath.join(parts, context.temp_allocator) or_else ""
 }
 
 // absolute_path 返回绝对路径；失败时原样返回。
+@(private)
 absolute_path :: proc(path: string) -> string {
 	abs, err := filepath.abs(path, context.temp_allocator)
 	if err != nil {
@@ -169,6 +183,7 @@ absolute_path :: proc(path: string) -> string {
 }
 
 // sha256_hex 返回内容的 SHA-256 十六进制摘要，用来判断 transcript 有没有被改过。
+@(private)
 sha256_hex :: proc(data: string) -> string {
 	digest := hash.hash_string(.SHA256, data, context.temp_allocator)
 	encoded, err := hex.encode(digest, context.temp_allocator)
@@ -178,17 +193,20 @@ sha256_hex :: proc(data: string) -> string {
 	return string(encoded)
 }
 
-// is_blank 报告字符串是否只有空白，对应 Python 的 str.strip() 判空。
+// is_blank 报告字符串是否只有空白。
+@(private)
 is_blank :: proc(text: string) -> bool {
 	return len(strings.trim_space(text)) == 0
 }
 
 // equal_fold 比较两个路径名，Windows 上大小写不敏感。
+@(private)
 equal_fold :: proc(a, b: string) -> bool {
 	return strings.equal_fold(a, b)
 }
 
 // equal_path 比较两个已经规范化的路径，大小写规则跟随平台。
+@(private)
 equal_path :: proc(a, b: string) -> bool {
 	when ODIN_OS == .Windows {
 		return strings.equal_fold(a, b)
@@ -197,25 +215,19 @@ equal_path :: proc(a, b: string) -> bool {
 }
 
 // filepath_base 返回路径的最后一段。
+@(private)
 filepath_base :: proc(path: string) -> string {
 	return filepath.base(path)
 }
 
-// stdin_read_all 读完标准输入，用来支持 `task == "-"`。
-stdin_read_all :: proc() -> string {
-	data, err := os.read_entire_file_from_file(os.stdin, context.allocator)
-	if err != nil {
-		return ""
-	}
-	return repair_utf8(string(data))
-}
-
 // utf8_continuation 报告这个字节是不是 UTF-8 字符的续字节（10xxxxxx）。
+@(private)
 utf8_continuation :: proc(b: byte) -> bool {
 	return b & 0xc0 == 0x80
 }
 
 // utf8_cut_end 把结尾切点收回到字符开头：不会把一个 UTF-8 字符切成两半。
+@(private)
 utf8_cut_end :: proc(text: string, index: int) -> int {
 	if index >= len(text) {
 		return len(text)
@@ -231,6 +243,7 @@ utf8_cut_end :: proc(text: string, index: int) -> int {
 }
 
 // utf8_cut_start 把开头切点移到下一个字符开头。
+@(private)
 utf8_cut_start :: proc(text: string, index: int) -> int {
 	if index < 0 {
 		return 0
@@ -246,6 +259,7 @@ utf8_cut_start :: proc(text: string, index: int) -> int {
 }
 
 // truncate_middle 保留长文本的头和尾，中间换成一句说明；完整内容留在磁盘上。
+@(private)
 truncate_middle :: proc(text: string, limit: int, full_path: string) -> string {
 	if limit <= 0 || len(text) <= limit {
 		return text
@@ -269,6 +283,7 @@ warn :: proc(args: ..any) {
 }
 
 // user_home 返回 home 目录；拿不到就返回 false。
+@(private)
 user_home :: proc() -> (string, bool) {
 	home, err := os.user_home_dir(context.temp_allocator)
 	if err != nil {
@@ -278,6 +293,7 @@ user_home :: proc() -> (string, bool) {
 }
 
 // append_text 往文件末尾追加内容，不存在就建。
+@(private)
 append_text :: proc(path: string, text: string) -> bool {
 	file, open_error := os.open(path, {.Create, .Write, .Append})
 	if open_error != nil {
@@ -291,12 +307,14 @@ append_text :: proc(path: string, text: string) -> bool {
 }
 
 // display_path 把路径分隔符统一成 `/`，用于提示词里的 cwd 和 skill 位置。
+@(private)
 display_path :: proc(path: string) -> string {
 	out, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
 	return out
 }
 
 // escape_xml 转义 XML 文本里的保留字符，用于 <available_skills> 的字段。
+@(private)
 escape_xml :: proc(text: string) -> string {
 	out := text
 	out, _ = strings.replace_all(out, "&", "&amp;", context.temp_allocator)
@@ -307,12 +325,14 @@ escape_xml :: proc(text: string) -> string {
 	return out
 }
 
-// round_3 保留三位小数，对应 Python 的 round(x, 3)。
+// round_3 保留三位小数。
+@(private)
 round_3 :: proc(value: f64) -> f64 {
 	return f64(i64(value * 1000 + 0.5)) / 1000
 }
 
-// zero_pad 把整数补前导零到 width 位，对应 Python 的 f"{n:03d}"。
+// zero_pad 把整数补前导零到 width 位。
+@(private)
 zero_pad :: proc(value: int, width: int) -> string {
 	assert(width > 0 && width <= 24, "zero_pad 的宽度要在 1..24 之间")
 	digits := fmt.aprintf("{}", value)

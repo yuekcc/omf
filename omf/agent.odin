@@ -1,7 +1,8 @@
 // agent 循环：把 transcript 发出去，执行模型要求的工具调用，把结果接上去，再来一轮。
 // 模型不再调用工具时这一轮就结束了 —— 没有别的规则替它做这个决定。
-package main
+package omf
 
+import "base:intrinsics"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -9,18 +10,22 @@ import "core:strings"
 import "core:time"
 
 // NOTE_EDIT_FAILED 是采纳 transcript 编辑失败时的说法。
+@(private)
 NOTE_EDIT_FAILED :: "[harness] transcript.json was edited but could not be loaded ({}); " +
 	"the previous transcript is used."
 
 // NOTE_RESUME_REPAIRED 说明续会话时补上的那条错误结果是怎么来的。
+@(private)
 NOTE_RESUME_REPAIRED :: "[harness] a tool call had no result because the process stopped " +
 	"before it returned; it got an error result. Re-run it if still needed."
 
 // NO_RESULT 补在被打断的进程留下的空工具结果上。
+@(private)
 NO_RESULT :: "[harness] this tool call has no result: the agent process stopped before it returned"
+@(private)
 INTERRUPTED_RESULT :: "[interrupted by the user before this finished]"
 
-// 状态字符串：与 freehand-mini 的取值一致，写进 meta.json 和 result.md。
+// 状态字符串：写进 meta.json 和 result.md。
 STATUS_RUNNING :: "running"
 STATUS_IDLE :: "idle"
 STATUS_DONE :: "done"
@@ -30,6 +35,7 @@ STATUS_MAX_TURNS :: "stopped_max_turns"
 STATUS_INTERRUPT :: "interrupt"
 
 // Meta 是 .state/meta.json 的内容：轮次、token 计数、状态。
+@(private)
 Meta :: struct {
 	turn:                i64,
 	t0_unix:             f64,
@@ -49,6 +55,29 @@ Meta :: struct {
 	elapsed_s:           f64,
 }
 
+// Event_Kind 是 agent 发出的事件种类。宿主订阅后自行决定怎么显示或记录。
+Event_Kind :: enum {
+	Model_Call,
+	Tool_Start,
+	Tool_End,
+	Reply,
+	Notice,
+	Error,
+}
+
+// Agent_Event 是一次事件的全部信息；不用的字段留空。
+Agent_Event :: struct {
+	kind:    Event_Kind,
+	name:    string,
+	command: string,
+	args:    string,
+	text:    string,
+	turn:    i64,
+}
+
+// Event_Handler 由宿主提供：agent 只管发事件，不决定怎么显示。
+Event_Handler :: #type proc(user_data: rawptr, event: Agent_Event)
+
 // Agent 是一个会话的全部状态。items 就是 transcript。
 Agent :: struct {
 	home:           string,
@@ -64,7 +93,9 @@ Agent :: struct {
 	interactive:    bool,
 	transcript_sha: string,
 	saved_len:      int,
-	renderer:       Renderer,
+	on_event:       Event_Handler,
+	event_data:     rawptr,
+	interrupt:      u32,
 	meta:           Meta,
 }
 
@@ -111,6 +142,7 @@ agent_log :: proc(agent: ^Agent, text: string) {
 }
 
 // agent_journal 往 log/journal.jsonl 追加一条结构化事件。
+@(private)
 agent_journal :: proc(agent: ^Agent, kind: string, fields: json.Object) {
 	record := new_object(3 + len(fields))
 	record["ts"] = json.Float(round_3(now_unix()))
@@ -130,19 +162,43 @@ agent_journal :: proc(agent: ^Agent, kind: string, fields: json.Object) {
 	}
 }
 
-// agent_observe 把一个事件交给渲染器；显示问题绝不能打断 agent。
-agent_observe :: proc(agent: ^Agent, event: Render_Event) {
-	render_event(&agent.renderer, event)
+// agent_on_event 设置宿主的事件处理程序；显示问题绝不能打断 agent。
+agent_on_event :: proc(agent: ^Agent, handler: Event_Handler, user_data: rawptr = nil) {
+	agent.on_event = handler
+	agent.event_data = user_data
+}
+
+// agent_observe 把事件交给宿主；没有订阅者时丢弃。
+agent_observe :: proc(agent: ^Agent, event: Agent_Event) {
+	if agent.on_event != nil {
+		agent.on_event(agent.event_data, event)
+	}
+}
+
+// agent_request_interrupt 请求结束当前回合；可从信号处理程序里调用。
+agent_request_interrupt :: proc "contextless" (agent: ^Agent) {
+	intrinsics.atomic_store(&agent.interrupt, 1)
+}
+
+// agent_clear_interrupt 清掉中断请求，开始下一个回合前由宿主调用。
+agent_clear_interrupt :: proc(agent: ^Agent) {
+	intrinsics.atomic_store(&agent.interrupt, 0)
+}
+
+// agent_interrupt_pending 报告是否有人要求中断。
+agent_interrupt_pending :: proc "contextless" (agent: ^Agent) -> bool {
+	return intrinsics.atomic_load(&agent.interrupt) != 0
 }
 
 // notify 是一条给用户看的提示。
 notify :: proc(agent: ^Agent, text: string) {
-	agent_observe(agent, Render_Event{kind = .Notice, text = text})
+	agent_observe(agent, Agent_Event{kind = .Notice, text = text})
 }
 
 // output_path 是这一轮第 index 个工具调用的完整输出文件。
+@(private)
 output_path :: proc(agent: ^Agent, index: int) -> string {
-	// 工具序号从 1 开始（t001_c1.txt），与 freehand-mini 的命名一致。
+	// 工具序号从 1 开始（t001_c1.txt）。
 	assert(index >= 1, "tool call indexes start at 1")
 	name := fmt.aprintf("t{}_c{}.txt", zero_pad(int(agent.meta.turn), 3), index)
 	return join_path(agent.out_dir, name)
@@ -154,6 +210,7 @@ transcript_path :: proc(agent: ^Agent) -> string {
 }
 
 // load_config 读 config.json；读不到就用默认值。
+@(private)
 load_config :: proc(agent: ^Agent) {
 	path := join_path(agent.home, "config.json")
 	value, read_ok := read_json_file(path)
@@ -177,6 +234,7 @@ load_config :: proc(agent: ^Agent) {
 }
 
 // load_prompt 读会话里的 prompt.md（没有就写一份内置的），并替换两个占位符。
+@(private)
 load_prompt :: proc(agent: ^Agent) {
 	path := join_path(agent.home, "prompt.md")
 	if !file_exists(path) {
@@ -216,6 +274,7 @@ save_transcript :: proc(agent: ^Agent, good: bool = true) -> bool {
 }
 
 // flush_notes 把攒下的提示变成一条 developer 消息。框架的话总要给模型一个说法。
+@(private)
 flush_notes :: proc(agent: ^Agent) {
 	if len(agent.notes) == 0 {
 		return
@@ -227,6 +286,7 @@ flush_notes :: proc(agent: ^Agent) {
 
 // load_transcript_if_edited 在下次请求前采纳被编辑过的 transcript.json，
 // 并把本轮之后新加的那几条 item 接在后面。
+@(private)
 load_transcript_if_edited :: proc(agent: ^Agent) {
 	path := transcript_path(agent)
 	data, ok := read_bytes(path)
@@ -288,6 +348,7 @@ load_transcript_if_edited :: proc(agent: ^Agent) {
 }
 
 // parse_transcript 解析 transcript.json：{"items": [...]} 或直接一个数组，元素都得是对象。
+@(private)
 parse_transcript :: proc(data: []byte) -> (ok: bool, items: []json.Value, reason: string) {
 	value, parse_error := json.parse_string(repair_utf8(string(data)), .JSON5, true)
 	if parse_error != nil {
@@ -314,6 +375,7 @@ parse_transcript :: proc(data: []byte) -> (ok: bool, items: []json.Value, reason
 }
 
 // save_meta 写 .state/meta.json。
+@(private)
 save_meta :: proc(agent: ^Agent) {
 	agent.meta.elapsed_s = round_1(now_unix() - agent.meta.t0_unix)
 	meta_path := join_path(agent.state_dir, "meta.json")
@@ -324,6 +386,7 @@ save_meta :: proc(agent: ^Agent) {
 
 // load_transcript_into 把磁盘上的 transcript.json（坏了就用 last_good）读进 agent。
 // 返回是否存在 transcript.json。
+@(private)
 load_transcript_into :: proc(agent: ^Agent) -> bool {
 	data, has_transcript := read_bytes(transcript_path(agent))
 	if !has_transcript {
@@ -353,6 +416,7 @@ load_transcript_into :: proc(agent: ^Agent) -> bool {
 
 // load_state 读回 meta.json 与 transcript.json；返回是不是续上一个已有会话。
 // meta.json 缺失或坏了但 transcript.json 还在时，仍算续上，免得旧对话被覆盖。
+@(private)
 load_state :: proc(agent: ^Agent) -> bool {
 	meta_loaded := false
 	value, ok := read_json_file(join_path(agent.state_dir, "meta.json"))
@@ -381,7 +445,7 @@ start :: proc(agent: ^Agent) -> bool {
 	resumed := load_state(agent)
 	load_config(agent)
 	load_prompt(agent)
-	// Tools、环境、skills、AGENTS.md 按 ap --print-system-prompt 的形状拼在 system 提示词里。
+	// Tools、环境、skills、AGENTS.md 这些节拼在 system 提示词里。
 	agent.prompt = build_system_prompt(agent.prompt, agent.cfg.workdir)
 	if resumed {
 		repaired := provider_pair_calls(&agent.items, NO_RESULT)
@@ -399,6 +463,7 @@ start :: proc(agent: ^Agent) -> bool {
 // --- 模型 ---
 
 // credentials 取 api_key：环境变量优先，其次 config.json 里的 api_key。
+@(private)
 credentials :: proc(agent: ^Agent) -> string {
 	if agent.cfg.api_key_env != "" {
 		if value := os.get_env(agent.cfg.api_key_env, context.temp_allocator); value != "" {
@@ -409,6 +474,7 @@ credentials :: proc(agent: ^Agent) -> string {
 }
 
 // call_model 发一次请求，并把 token 记账。
+@(private)
 call_model :: proc(agent: ^Agent) -> (json.Value, Api_Error, bool) {
 	started_at := now_unix()
 	resp, api_error, ok := provider_call(
@@ -417,6 +483,7 @@ call_model :: proc(agent: ^Agent) -> (json.Value, Api_Error, bool) {
 		agent.tools,
 		agent.prompt,
 		credentials(agent),
+		&agent.interrupt,
 	)
 	if !ok {
 		return resp, api_error, false
@@ -427,6 +494,7 @@ call_model :: proc(agent: ^Agent) -> (json.Value, Api_Error, bool) {
 }
 
 // account 累计 token 与延迟，并记一条 journal。
+@(private)
 account :: proc(agent: ^Agent, resp: json.Value, latency_s: f64) {
 	input_tokens := i64(0)
 	output_tokens := i64(0)
@@ -473,6 +541,7 @@ status_line :: proc(agent: ^Agent) -> string {
 }
 
 // failure_text 把接口错误说成人能看懂的一句话。
+@(private)
 failure_text :: proc(api_error: Api_Error) -> string {
 	if api_error.status == 0 {
 		return api_error.body
@@ -493,7 +562,7 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 	start_turn := agent.meta.turn
 	empty_replies := 0
 	for {
-		if interrupt_pending() {
+		if agent_interrupt_pending(agent) {
 			return Turn_Result{status = STATUS_INTERRUPT}
 		}
 		if agent.cfg.max_turns > 0 && agent.meta.turn - start_turn >= i64(agent.cfg.max_turns) {
@@ -505,10 +574,10 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 		load_transcript_if_edited(agent)
 		flush_notes(agent)
 		agent.meta.turn += 1
-		agent_observe(agent, Render_Event{kind = .Model_Call, turn = agent.meta.turn})
+		agent_observe(agent, Agent_Event{kind = .Model_Call, turn = agent.meta.turn})
 		resp, api_error, ok := call_model(agent)
 		if !ok {
-			if interrupt_pending() {
+			if agent_interrupt_pending(agent) {
 				return Turn_Result{status = STATUS_INTERRUPT}
 			}
 			return Turn_Result{status = STATUS_ERROR, summary = failure_text(api_error)}
@@ -553,11 +622,11 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			agent_journal(agent, "assistant", fields)
 			if len(digest.calls) > 0 {
 				// 有工具要跑时，助手这句话是跑工具之前的解说。
-				agent_observe(agent, Render_Event{kind = .Reply, text = digest.text})
+				agent_observe(agent, Agent_Event{kind = .Reply, text = digest.text})
 			}
 		}
 		for call, index in digest.calls {
-			if interrupt_pending() {
+			if agent_interrupt_pending(agent) {
 				return Turn_Result{status = STATUS_INTERRUPT}
 			}
 			if run_tool_call(agent, call, index + 1) {
@@ -590,6 +659,7 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 }
 
 // run_tool_call 执行一次工具调用并把结果接进 transcript；被用户打断时提前返回。
+@(private)
 run_tool_call :: proc(agent: ^Agent, call: Tool_Call, index: int) -> (interrupted: bool) {
 	name := call.name
 	args_value: json.Value
@@ -622,7 +692,7 @@ run_tool_call :: proc(agent: ^Agent, call: Tool_Call, index: int) -> (interrupte
 	}
 	agent_observe(
 		agent,
-		Render_Event {
+		Agent_Event {
 			kind = .Tool_Start,
 			name = name,
 			command = command,
@@ -642,7 +712,7 @@ run_tool_call :: proc(agent: ^Agent, call: Tool_Call, index: int) -> (interrupte
 		}
 	}
 	append(&agent.items, provider_tool_result(call.call_id, result))
-	agent_observe(agent, Render_Event{kind = .Tool_End, name = name, text = result})
+	agent_observe(agent, Agent_Event{kind = .Tool_End, name = name, text = result})
 	return false
 }
 
@@ -688,48 +758,21 @@ submit :: proc(agent: ^Agent, text: string) -> Turn_Result {
 	return result
 }
 
-// prepare_headless_task 读会话并加上开场任务：续上会话时 task 是下一条消息，新会话从它开场。
-prepare_headless_task :: proc(agent: ^Agent, task: string, has_task: bool) -> (resumed: bool) {
-	resumed = start(agent)
-	if resumed {
-		if has_task {
-			ask(agent, task)
-			save_transcript(agent, true)
-		}
-	} else {
-		task_text := task
-		if !has_task {
-			if text, ok := read_text(join_path(agent.home, "task.md")); ok {
-				task_text = text
-			} else {
-				task_text = "No task given."
-			}
-		}
-		ask(agent, task_text)
-		save_transcript(agent, true)
+// interrupted 给没来得及返回的工具调用补上结果，让 transcript 保持合法。
+interrupted :: proc(agent: ^Agent) {
+	open := provider_open_calls(agent.items[:])
+	for call_id in open {
+		append(&agent.items, provider_tool_result(call_id, INTERRUPTED_RESULT))
 	}
-	return resumed
+	append(&agent.notes, "[harness] the user interrupted the previous turn.")
+	agent_journal(agent, "interrupt", new_object(0))
+	agent.meta.status = STATUS_IDLE
+	save_transcript(agent, true)
+	save_meta(agent)
 }
 
-// run_headless 处理 task（或 task.md）直到模型不再调用工具。
-run_headless :: proc(agent: ^Agent, task: string, has_task: bool) -> int {
-	prepare_headless_task(agent, task, has_task)
-	agent_log(agent, fmt.aprintf("start: model={} workdir={}", agent.cfg.model, agent.cfg.workdir))
-	result := run_turn(agent)
-	if result.status == STATUS_INTERRUPT {
-		interrupted(agent)
-		clear_interrupt()
-		return 130
-	}
-	finish(agent, result.status, result.summary)
-	if result.status == STATUS_ERROR {
-		return 1
-	}
-	return 0
-}
-
-// finish 记下最终状态：result.md、journal、meta。
-finish :: proc(agent: ^Agent, status: string, summary: string) {
+// agent_finish 记下一次运行的最终状态：result.md、journal、meta。
+agent_finish :: proc(agent: ^Agent, status: string, summary: string) {
 	agent.meta.status = status
 	agent.meta.finish_summary = summary
 	result_path := join_path(agent.log_dir, "result.md")
@@ -745,21 +788,29 @@ finish :: proc(agent: ^Agent, status: string, summary: string) {
 	agent_log(agent, fmt.aprintf("finished: {} after {} turns", status, agent.meta.turn))
 }
 
-// interrupted 给没来得及返回的工具调用补上结果，让 transcript 保持合法。
-interrupted :: proc(agent: ^Agent) {
-	open := provider_open_calls(agent.items[:])
-	for call_id in open {
-		append(&agent.items, provider_tool_result(call_id, INTERRUPTED_RESULT))
-	}
-	append(&agent.notes, "[harness] the user interrupted the previous turn.")
-	agent_journal(agent, "interrupt", new_object(0))
-	agent.meta.status = STATUS_IDLE
-	save_transcript(agent, true)
-	save_meta(agent)
+// agent_finish_summary 是最近一次 agent_finish 的摘要。
+agent_finish_summary :: proc(agent: ^Agent) -> string {
+	return agent.meta.finish_summary
+}
+
+// agent_workdir 是这个会话的工作目录。
+agent_workdir :: proc(agent: ^Agent) -> string {
+	return agent.cfg.workdir
+}
+
+// agent_model 是这个会话用的模型名。
+agent_model :: proc(agent: ^Agent) -> string {
+	return agent.cfg.model
+}
+
+// agent_home 是会话目录。
+agent_home :: proc(agent: ^Agent) -> string {
+	return agent.home
 }
 
 // --- meta 的 JSON 形状 ---
 
+@(private)
 meta_to_json :: proc(meta: Meta) -> json.Object {
 	object := new_object(17)
 	object["turn"] = json.Integer(meta.turn)
@@ -781,6 +832,7 @@ meta_to_json :: proc(meta: Meta) -> json.Object {
 	return object
 }
 
+@(private)
 meta_from_json :: proc(object: json.Object) -> Meta {
 	return Meta {
 		turn = obj_int(object, "turn", 0),

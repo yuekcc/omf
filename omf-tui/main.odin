@@ -1,6 +1,7 @@
 // 入口：解析参数、找或建会话、跑 headless 或交互模式。
+// SDK 只提供 agent loop、session、skill；这里负责终端与命令行。
 //
-// 用法（与 freehand-mini 的 Python 版一致）：
+// 用法：
 //   omf                                 交互模式
 //   omf -p "列出当前目录的文件"          单次任务，最终回复打到 stdout
 //   omf --sessions                      列出会话
@@ -9,14 +10,14 @@
 //   omf --resume <会话 id 前缀> -p "继续"
 package main
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:bufio"
 import "core:c/libc"
-import "core:encoding/json"
 import "core:fmt"
-import "base:intrinsics"
 import "core:os"
 import "core:strings"
+import omf "../omf"
 
 USAGE :: "usage: omf [-h] [--version] [--sessions] [--skills] [-p TASK] [--resume ID] \n" +
 	"           [-c] [--model MODEL] [--api-base URL] [--workdir DIR] [task]"
@@ -31,32 +32,26 @@ Any other /name that is a skill is sent as the message that asks for it. Anythin
 
 // --- 中断 ---
 
-// interrupt_requested 由 Ctrl-C 的处理程序置位，主循环和工具轮询它。
-// 用原子操作读写：处理程序可能在别的线程上跑（Windows 的控制台事件）。
-interrupt_requested: u32
+// active_agent 是当前会话；Ctrl-C 的处理程序从别的线程读它并置中断标志。
+active_agent: ^omf.Agent
 
 on_sigint :: proc "c" (_: i32) {
-	intrinsics.atomic_store(&interrupt_requested, 1)
-}
-
-interrupt_pending :: proc "contextless" () -> bool {
-	return intrinsics.atomic_load(&interrupt_requested) != 0
-}
-
-clear_interrupt :: proc() {
-	intrinsics.atomic_store(&interrupt_requested, 0)
+	agent := intrinsics.atomic_load(&active_agent)
+	if agent != nil {
+		omf.agent_request_interrupt(agent)
+	}
 }
 
 install_interrupt_handler :: proc() {
 	// SIG_ERR 才会失败；新进程拿到的"上一个处理程序"是 SIG_DFL，也就是 0。
 	previous := libc.signal(libc.SIGINT, on_sigint)
 	if cast(rawptr)previous == libc.SIG_ERR {
-		warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
+		omf.warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
 	}
 	when ODIN_OS == .Windows {
 		// Windows 的 Ctrl-C 是控制台事件，不走 signal(SIGINT)。
 		if !install_console_ctrl_handler() {
-			warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
+			omf.warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
 		}
 	}
 }
@@ -71,9 +66,9 @@ omf_assertion_failure :: proc(
 	loc: runtime.Source_Code_Location,
 ) -> ! {
 	text := fmt.aprintf("{}: {} ({}:{}:{})", prefix, message, loc.file_path, loc.line, loc.column)
-	warn(text)
+	omf.warn(text)
 	if last_error_path != "" {
-		write_text(last_error_path, strings.concatenate({text, "\n"}))
+		_ = os.write_entire_file(last_error_path, transmute([]byte)strings.concatenate({text, "\n"}))
 	}
 	runtime.default_assertion_failure_proc(prefix, message, loc)
 }
@@ -112,14 +107,14 @@ option_value :: proc(
 		return attached, true
 	}
 	if index^ + 1 >= len(argv) {
-		warn(fmt.aprintf("omf: {} needs a value", option))
+		omf.warn(fmt.aprintf("omf: {} needs a value", option))
 		return "", false
 	}
 	index^ += 1
 	return argv[index^], true
 }
 
-// parse_args 按 Python 版的 argparse 定义解析参数；出错时返回 false（调用方退 2）。
+// parse_args 解析命令行参数；出错时返回 false（调用方退 2）。
 parse_args :: proc(argv: []string) -> (Args, bool) {
 	args := Args{}
 	for index := 0; index < len(argv); index += 1 {
@@ -181,11 +176,11 @@ parse_args :: proc(argv: []string) -> (Args, bool) {
 			args.has_workdir = true
 		case:
 			if len(argument) > 0 && argument[0] == '-' && argument != "-" {
-				warn(fmt.aprintf("omf: unrecognized argument: {}", argument))
+				omf.warn(fmt.aprintf("omf: unrecognized argument: {}", argument))
 				return args, false
 			}
 			if args.has_task {
-				warn(fmt.aprintf("omf: unexpected argument: {}", argument))
+				omf.warn(fmt.aprintf("omf: unexpected argument: {}", argument))
 				return args, false
 			}
 			args.task = argument
@@ -195,12 +190,21 @@ parse_args :: proc(argv: []string) -> (Args, bool) {
 	return args, true
 }
 
+// stdin_read_all 读完标准输入，用来支持 `task == "-"`。
+stdin_read_all :: proc() -> string {
+	data, err := os.read_entire_file_from_file(os.stdin, context.allocator)
+	if err != nil {
+		return ""
+	}
+	return omf.repair_utf8(string(data))
+}
+
 // --- 运行 ---
 
 run :: proc(argv: []string) -> int {
 	args, parse_ok := parse_args(argv)
 	if !parse_ok {
-		warn(USAGE)
+		omf.warn(USAGE)
 		return 2
 	}
 	if args.show_help {
@@ -208,12 +212,12 @@ run :: proc(argv: []string) -> int {
 		return 0
 	}
 	if args.show_version {
-		fmt.println(VERSION)
+		fmt.println(omf.VERSION)
 		return 0
 	}
 	cwd, cwd_error := os.get_working_directory(context.temp_allocator)
 	if cwd_error != nil {
-		warn("[omf] cannot read the working directory")
+		omf.warn("[omf] cannot read the working directory")
 		return 1
 	}
 	if args.list_skills {
@@ -225,7 +229,7 @@ run :: proc(argv: []string) -> int {
 		return 0
 	}
 	if args.list_sessions {
-		for session in session_list() {
+		for session in omf.session_list() {
 			fmt.println(fmt.aprintf("{}  {}  {} turns", session.id, session.cwd, session.turns))
 		}
 		return 0
@@ -235,9 +239,9 @@ run :: proc(argv: []string) -> int {
 	have_dir := false
 	if args.has_resume || args.cont {
 		if args.has_resume {
-			found, ok := session_find(args.resume)
+			found, ok := omf.session_find(args.resume)
 			if !ok {
-				warn(
+				omf.warn(
 					fmt.aprintf(
 						"no single session matches \"{}\" (see --sessions)",
 						args.resume,
@@ -247,14 +251,14 @@ run :: proc(argv: []string) -> int {
 			}
 			dir = found
 			have_dir = true
-		} else if found, ok := session_latest(cwd); ok {
+		} else if found, ok := omf.session_latest(cwd); ok {
 			dir = found
 			have_dir = true
 		} else {
-			warn("no earlier session in this directory; starting a new one")
+			omf.warn("no earlier session in this directory; starting a new one")
 		}
 		if have_dir && (args.has_model || args.has_api_base || args.has_workdir) {
-			warn(
+			omf.warn(
 				"model, api_base and workdir apply to new sessions only; the session keeps its own settings",
 			)
 		}
@@ -272,73 +276,69 @@ run :: proc(argv: []string) -> int {
 	}
 
 	if !have_dir {
-		created, created_ok := session_create(cwd, !has_task)
+		created, created_ok := omf.session_create(cwd, !has_task)
 		if !created_ok {
 			return 1
 		}
 		dir = created
 		// 命令行覆盖只写进新会话：老会话保留它自己的设置。
-		path := join_path(dir, "config.json")
-		config_object := new_object(11)
-		if value, read_ok := read_json_file(path); read_ok {
-			if existing, is_object := object_of(value); is_object {
-				config_object = existing
-			}
+		overrides := omf.Config_Overrides {
+			model        = args.model,
+			has_model    = args.has_model,
+			api_base     = args.api_base,
+			has_api_base = args.has_api_base,
+			workdir      = args.workdir,
+			has_workdir  = args.has_workdir,
 		}
-		if args.has_model {
-			config_object["model"] = json.String(args.model)
-		}
-		if args.has_api_base {
-			config_object["api_base"] = json.String(args.api_base)
-		}
-		if args.has_workdir {
-			config_object["workdir"] = json.String(args.workdir)
-		}
-		if _, written := write_json_file(path, config_object); !written {
-			warn("[omf] cannot write config.json in", dir)
+		if !omf.session_apply_overrides(dir, overrides) {
 			return 1
 		}
 	}
 
-	last_error_path = join_path(dir, ".state", "last_error.txt")
-	agent := agent_new(dir, !has_task)
+	last_error_path = omf.session_error_path(dir)
+	agent := new(omf.Agent)
+	agent^ = omf.agent_new(dir, !has_task)
+	intrinsics.atomic_store(&active_agent, agent)
+	defer intrinsics.atomic_store(&active_agent, nil)
 	if has_task {
 		task_text := strings.concatenate({task, "\n"})
 		if strings.trim_space(task) == "-" {
 			// 标准输入的内容就是一个减号：原样保存，读回来还是同一个任务。
 			task_text = task
 		}
-		if !write_text(join_path(dir, "task.md"), task_text) {
-			warn("[omf] cannot write task.md in", dir)
+		if !omf.session_write_task(dir, task_text) {
 			return 1
 		}
-		agent.renderer = stderr_renderer()
-		code := run_headless(&agent, task, has_task)
-		if len(agent.meta.finish_summary) > 0 {
+		renderer := new(Renderer)
+		renderer^ = stderr_renderer()
+		omf.agent_on_event(agent, renderer_event, renderer)
+		code := run_headless(agent, task, has_task)
+		summary := omf.agent_finish_summary(agent)
+		if len(summary) > 0 {
 			if code == 0 {
-				fmt.println(clean(agent.meta.finish_summary))
+				fmt.println(clean(summary))
 			} else {
-				fmt.fprintln(os.stderr, clean(agent.meta.finish_summary))
+				fmt.fprintln(os.stderr, clean(summary))
 			}
 		}
 		return code
 	}
-	return run_interactive(&agent)
+	return run_interactive(agent)
 }
 
 // interactive_command 处理 /开头的内置命令；返回是否已处理以及是否退出。
-interactive_command :: proc(agent: ^Agent, text: string) -> (handled: bool, quit: bool) {
+interactive_command :: proc(agent: ^omf.Agent, text: string) -> (handled: bool, quit: bool) {
 	switch text {
 	case "/quit", "/exit", "/q":
 		return true, true
 	case "/help":
 		fmt.println(HELP)
 	case "/status":
-		fmt.println(status_line(agent))
+		fmt.println(omf.status_line(agent))
 	case "/transcript":
-		fmt.println(transcript_path(agent))
+		fmt.println(omf.transcript_path(agent))
 	case "/skills":
-		fmt.println(strings.trim_right(describe_skills(agent.cfg.workdir), "\n"))
+		fmt.println(strings.trim_right(describe_skills(omf.agent_workdir(agent)), "\n"))
 	case:
 		return false, false
 	}
@@ -346,16 +346,18 @@ interactive_command :: proc(agent: ^Agent, text: string) -> (handled: bool, quit
 }
 
 // run_interactive 是交互模式：一行一条消息，/开头的命令由本程序处理。
-run_interactive :: proc(agent: ^Agent) -> int {
+run_interactive :: proc(agent: ^omf.Agent) -> int {
 	when ODIN_OS == .Windows {
 		// Ctrl-C 要靠控制台事件送来；没有控制台时先绑一个。
 		if !ensure_console() {
-			warn("[omf] no console is available; Ctrl-C cannot reach this process")
+			omf.warn("[omf] no console is available; Ctrl-C cannot reach this process")
 		}
 	}
-	resumed := start(agent)
-	agent.renderer = stdout_renderer()
-	renderer_banner(&agent.renderer, agent, resumed)
+	resumed := omf.start(agent)
+	renderer := new(Renderer)
+	renderer^ = stdout_renderer()
+	omf.agent_on_event(agent, renderer_event, renderer)
+	renderer_banner(renderer, agent, resumed)
 
 	reader: bufio.Reader
 	bufio.reader_init(&reader, os.to_reader(os.stdin))
@@ -367,9 +369,9 @@ run_interactive :: proc(agent: ^Agent) -> int {
 		line, read_error := bufio.reader_read_string(&reader, '\n')
 		at_end := read_error != nil
 		if at_end {
-			if interrupt_pending() {
+			if omf.agent_interrupt_pending(agent) {
 				// 在提示符上按 Ctrl-C：清掉这一行，不结束会话。
-				clear_interrupt()
+				omf.agent_clear_interrupt(agent)
 				fmt.println()
 				continue
 			}
@@ -388,20 +390,20 @@ run_interactive :: proc(agent: ^Agent) -> int {
 		}
 		if !handled {
 			message := text
-			if expanded, ok := expand_skill(agent.cfg.workdir, text); ok {
+			if expanded, ok := omf.expand_skill(omf.agent_workdir(agent), text); ok {
 				message = expanded
 			}
-			result := submit(agent, message)
+			result := omf.submit(agent, message)
 			switch result.status {
-			case STATUS_INTERRUPT:
-				interrupted(agent)
-				clear_interrupt()
-				notify(agent, "[interrupted]")
-			case STATUS_ERROR:
-				agent_observe(agent, Render_Event{kind = .Error, text = result.summary})
+			case omf.STATUS_INTERRUPT:
+				omf.interrupted(agent)
+				omf.agent_clear_interrupt(agent)
+				omf.notify(agent, "[interrupted]")
+			case omf.STATUS_ERROR:
+				omf.agent_observe(agent, omf.Agent_Event{kind = .Error, text = result.summary})
 			case:
-				if !is_blank(result.summary) {
-					agent_observe(agent, Render_Event{kind = .Reply, text = result.summary})
+				if len(strings.trim_space(result.summary)) > 0 {
+					omf.agent_observe(agent, omf.Agent_Event{kind = .Reply, text = result.summary})
 				}
 			}
 		}

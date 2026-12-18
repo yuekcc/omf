@@ -7,7 +7,7 @@
 //   transcript.json   发给模型的 items，每轮后重写
 //   log/              journal.jsonl、harness.log、outputs/、result.md
 //   .state/           meta.json、transcript.last_good.json、last_error.txt
-package main
+package omf
 
 import "core:encoding/json"
 import "core:fmt"
@@ -20,13 +20,17 @@ import "core:time"
 
 // 用户的会话都在这个目录名下，与 freehand-mini（Python 版）保持同名同结构，
 // 所以两个实现可以互相接着跑同一个会话。
+@(private)
 HOME_ENV :: "MINI_FREEHAND_HOME"
+@(private)
 HOME_DIR_NAME :: ".freehand-mini"
+@(private)
 SESSIONS_DIR_NAME :: "sessions"
 
 VERSION :: "0.1.1-omf"
 
 // 内置的系统提示词：编译进二进制，建会话时写进会话目录，之后以会话里的那份为准。
+@(private)
 PROMPT_TEMPLATE :: #load("prompt.md", string)
 
 // Config 对应 config.json。max_turns 为 0 表示不设上限（config.json 里写 null）。
@@ -45,6 +49,7 @@ Config :: struct {
 }
 
 // default_config 新建会话时的默认设置。headless 运行得有上限，人可以随时打断交互会话。
+@(private)
 default_config :: proc(workdir: string, interactive: bool) -> Config {
 	max_turns := 50
 	if interactive {
@@ -66,6 +71,7 @@ default_config :: proc(workdir: string, interactive: bool) -> Config {
 }
 
 // config_apply_json 把 JSON 对象里的字段覆盖到 config 上；缺的字段保留原值。
+@(private)
 config_apply_json :: proc(config: ^Config, object: json.Object) {
 	config.model = obj_string(object, "model", config.model)
 	config.api_base = obj_string(object, "api_base", config.api_base)
@@ -100,6 +106,7 @@ config_apply_json :: proc(config: ^Config, object: json.Object) {
 }
 
 // config_from_json 读会话的 config.json：缺的字段用默认值补上，多余字段忽略。
+@(private)
 config_from_json :: proc(object: json.Object, home: string) -> Config {
 	workdir := obj_string(object, "workdir", home)
 	if workdir == "" {
@@ -112,12 +119,14 @@ config_from_json :: proc(object: json.Object, home: string) -> Config {
 
 // global_config_path 是用户级默认配置：$MINI_FREEHAND_HOME/config.json。
 // 只影响新建的会话；老会话仍然用自己的 config.json。
+@(private)
 global_config_path :: proc() -> string {
 	return join_path(session_home(), "config.json")
 }
 
 // new_session_config 生成新会话的配置：内置默认值，叠加全局配置文件（存在时）。
 // 命令行上的 --model / --api-base / --workdir 由调用方在这之后覆盖。
+@(private)
 new_session_config :: proc(global_path: string, workdir: string, interactive: bool) -> Config {
 	config := default_config(workdir, interactive)
 	if !file_exists(global_path) {
@@ -138,6 +147,7 @@ new_session_config :: proc(global_path: string, workdir: string, interactive: bo
 }
 
 // config_to_json 把 Config 写回 config.json 的形状。
+@(private)
 config_to_json :: proc(config: Config) -> json.Object {
 	object := new_object(11)
 	object["model"] = json.String(config.model)
@@ -159,10 +169,12 @@ config_to_json :: proc(config: Config) -> json.Object {
 }
 
 // HOME_PERMISSIONS 是会话根目录的权限：只有自己可读写进入。
+@(private)
 HOME_PERMISSIONS :: os.Permissions{.Execute_User, .Write_User, .Read_User}
 
 // ensure_private_home 建好会话根目录并只留给自己访问（0700）。
 // 会话和日志都是纯文本；挡住其他本机账号的是目录权限。旧版本留下的宽松目录第一次用到时收紧。
+@(private)
 ensure_private_home :: proc(path: string) {
 	if !os.is_directory(path) {
 		_ = os.make_directory_all(path, HOME_PERMISSIONS)
@@ -171,13 +183,14 @@ ensure_private_home :: proc(path: string) {
 	if stat_error != nil {
 		return
 	}
-	// Windows 上 chmod 的权限位只是参考，对应 Python 里 getuid 为 None 的情况。
+	// Windows 上 chmod 的权限位只是参考。
 	if (transmute(u32)info.mode & 0o077) != 0 && home_owned_by_user(path) {
 		_ = os.change_mode(path, HOME_PERMISSIONS)
 	}
 }
 
 // session_home 是会话根目录：$MINI_FREEHAND_HOME（默认 ~/.freehand-mini），只对自己开放（0700）。
+@(private)
 session_home :: proc() -> string {
 	path: string
 	from_env := os.get_env(HOME_ENV, context.temp_allocator)
@@ -203,11 +216,13 @@ session_home :: proc() -> string {
 }
 
 // sessions_root 是所有会话目录的父目录。
+@(private)
 sessions_root :: proc() -> string {
 	return join_path(session_home(), SESSIONS_DIR_NAME)
 }
 
 // random_suffix 生成 n 位十六进制随机串，用来避免同一秒内建的会话重名。
+@(private)
 random_suffix :: proc(digits: int) -> string {
 	assert(digits > 0 && digits <= 32, "session ids use at most 32 hex digits")
 	rand.reset(
@@ -264,6 +279,60 @@ session_create :: proc(cwd: string, interactive: bool) -> (path: string, ok: boo
 	return path, true
 }
 
+// Config_Overrides 是新建/修改会话时对 config.json 的字段覆盖。
+Config_Overrides :: struct {
+	model:        string,
+	has_model:    bool,
+	api_base:     string,
+	has_api_base: bool,
+	workdir:      string,
+	has_workdir:  bool,
+}
+
+// session_apply_overrides 把覆盖字段写进会话的 config.json，其余字段保留。
+session_apply_overrides :: proc(dir: string, overrides: Config_Overrides) -> bool {
+	path := join_path(dir, "config.json")
+	config_object := new_object(11)
+	if value, read_ok := read_json_file(path); read_ok {
+		if existing, is_object := object_of(value); is_object {
+			config_object = existing
+		}
+	}
+	if overrides.has_model {
+		config_object["model"] = json.String(overrides.model)
+	}
+	if overrides.has_api_base {
+		config_object["api_base"] = json.String(overrides.api_base)
+	}
+	if overrides.has_workdir {
+		config_object["workdir"] = json.String(overrides.workdir)
+	}
+	if _, written := write_json_file(path, config_object); !written {
+		warn("[omf] cannot write config.json in", dir)
+		return false
+	}
+	return true
+}
+
+// session_write_task 把 headless 任务写进会话的 task.md。
+session_write_task :: proc(dir: string, text: string) -> bool {
+	if !write_text(join_path(dir, "task.md"), text) {
+		warn("[omf] cannot write task.md in", dir)
+		return false
+	}
+	return true
+}
+
+// session_read_task 读会话的 task.md。
+session_read_task :: proc(dir: string) -> (string, bool) {
+	return read_text(join_path(dir, "task.md"))
+}
+
+// session_error_path 是崩溃时写诊断的位置。
+session_error_path :: proc(dir: string) -> string {
+	return join_path(dir, ".state", "last_error.txt")
+}
+
 // Session_Info 是 --sessions 与 -c 需要的那点信息。
 Session_Info :: struct {
 	id:    string,
@@ -273,6 +342,7 @@ Session_Info :: struct {
 }
 
 // session_info 读一个会话目录的 session.json 和 meta.json。
+@(private)
 session_info :: proc(path: string) -> Session_Info {
 	info := Session_Info {
 		id   = filepath_base(path),
@@ -298,6 +368,7 @@ session_list :: proc() -> []Session_Info {
 }
 
 // session_list_in 列出 root 下的全部会话，新的在前。
+@(private)
 session_list_in :: proc(root: string) -> []Session_Info {
 	if !dir_exists(root) {
 		return nil
@@ -327,6 +398,7 @@ session_latest :: proc(cwd: string) -> (string, bool) {
 }
 
 // session_latest_in 在 root 下找出在 cwd 启动的最近一个会话。
+@(private)
 session_latest_in :: proc(root: string, cwd: string) -> (string, bool) {
 	target := absolute_path(cwd)
 	for session in session_list_in(root) {
@@ -343,6 +415,7 @@ session_find :: proc(prefix: string) -> (string, bool) {
 }
 
 // session_find_in 在 root 下按 id 前缀找会话；只有一个匹配时才算找到。
+@(private)
 session_find_in :: proc(root: string, prefix: string) -> (string, bool) {
 	found := ""
 	count := 0

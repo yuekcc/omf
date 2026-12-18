@@ -2,8 +2,8 @@
 //
 // 输出直接写进 log/outputs/t{轮次}_c{序号}.txt，transcript 里只放大头和大尾；
 // 命令超时会被杀掉。杀的是 shell 本身（os 的 process_kill），子进程可能残留；
-// 与 freehand-mini 文档里的限制一样。
-package main
+// 子进程可能残留。
+package omf
 
 import "core:encoding/json"
 import "core:fmt"
@@ -13,16 +13,20 @@ import "core:strings"
 import "core:time"
 
 // BASH_DESCRIPTION 是 bash 工具给模型的说明。
+@(private)
 BASH_DESCRIPTION :: "Run a bash command (bash -lc) in the workdir from config.json. Returns combined stdout+stderr and the exit code; the shell is killed after timeout_s seconds (default from config.json), so child processes it started may keep running. For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 & then read LOG later."
 
 // BASH_PARAMETERS 是 bash 工具参数的 JSON Schema，原样写进 system prompt 的 Tools 段。
+@(private)
 BASH_PARAMETERS :: `{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer","description":"seconds before the command is killed"}},"required":["command"],"additionalProperties":false}`
 
-// TOOLS_JSON 是发给模型的工具定义，和 freehand-mini 的 tools.py 一致。
+// TOOLS_JSON 是发给模型的工具定义。
+@(private)
 TOOLS_JSON :: `[{"type":"function","name":"bash","description":"` + BASH_DESCRIPTION + `","parameters":` + BASH_PARAMETERS + `}]`
 
-// tool_prompt_section 是 system prompt 的 `## Tools` 内容，形状与 ap --print-system-prompt 一样：
+// tool_prompt_section 是 system prompt 的 `## Tools` 内容：
 // 每个工具一段 `### 名称`、说明、`Parameter JSON Schema: ...`。
+@(private)
 tool_prompt_section :: proc() -> string {
 	return fmt.aprintf(
 		"\n### bash\n{}\nParameter JSON Schema: {}\n",
@@ -32,6 +36,7 @@ tool_prompt_section :: proc() -> string {
 }
 
 // tools_array 解析工具定义；解析失败说明源码里的 JSON 写坏了。
+@(private)
 tools_array :: proc() -> json.Array {
 	value, err := json.parse_string(TOOLS_JSON, .JSON5, true)
 	if err != nil {
@@ -45,9 +50,11 @@ tools_array :: proc() -> json.Array {
 }
 
 // REQUIRED_ARGS_BASH 是 bash 必须带的参数。
+@(private)
 REQUIRED_ARGS_BASH := [?]string{"command"}
 
 // required_arguments 返回一个工具必须带的参数。
+@(private)
 required_arguments :: proc(name: string) -> []string {
 	if name == "bash" {
 		return REQUIRED_ARGS_BASH[:]
@@ -56,6 +63,7 @@ required_arguments :: proc(name: string) -> []string {
 }
 
 // invalid_arguments 说明这次调用为什么不能照原样执行；参数没问题时返回 false。
+@(private)
 invalid_arguments :: proc(name: string, args: json.Value) -> (reason: string, invalid: bool) {
 	object, is_object := object_of(args)
 	if !is_object {
@@ -94,7 +102,8 @@ invalid_arguments :: proc(name: string, args: json.Value) -> (reason: string, in
 	return "", false
 }
 
-// all_digits 判断字符串非空且全是十进制数字，对应 Python 的 str.isdigit()。
+// all_digits 判断字符串非空且全是十进制数字。
+@(private)
 all_digits :: proc(text: string) -> bool {
 	if len(text) == 0 {
 		return false
@@ -108,6 +117,7 @@ all_digits :: proc(text: string) -> bool {
 }
 
 // timeout_from 取这次调用的超时秒数：参数优先，否则用 config.json 里的。
+@(private)
 timeout_from :: proc(args: json.Object, fallback: int) -> (seconds: int, ok: bool) {
 	value, present := obj_get(args, "timeout_s")
 	if !present {
@@ -136,10 +146,12 @@ timeout_from :: proc(args: json.Object, fallback: int) -> (seconds: int, ok: boo
 
 // WINDOWS_GIT_BASH 是 Windows 上默认用的 bash：Git for Windows 自带的那个。
 // 用绝对路径走它，免得 PATH 里先碰到 System32 下的 WSL bash（路径语义不一样）。
+@(private)
 WINDOWS_GIT_BASH :: `C:\Program Files\Git\bin\bash.exe`
 
 // shell_candidates 按顺序列出执行命令要试的 shell。
 // Windows 上 Git Bash 在就用它，否则退回 PATH 里的 bash / sh。
+@(private)
 shell_candidates :: proc() -> []string {
 	shells := make([dynamic]string, 0, 3)
 	when ODIN_OS == .Windows {
@@ -152,6 +164,7 @@ shell_candidates :: proc() -> []string {
 }
 
 // shell_start 起一个 `bash -lc 命令`，输出写进 output_file。
+@(private)
 shell_start :: proc(
 	shell, command, working_dir: string,
 	output_file: ^os.File,
@@ -168,6 +181,7 @@ shell_start :: proc(
 }
 
 // close_file 关文件；关不掉也没有补救手段，写一句警告就好。
+@(private)
 close_file :: proc(file: ^os.File) {
 	if err := os.close(file); err != nil {
 		warn("[omf] close:", os.error_string(err))
@@ -175,6 +189,7 @@ close_file :: proc(file: ^os.File) {
 }
 
 // kill_process 杀掉进程；杀不掉也没别的办法，写一句警告就好。
+@(private)
 kill_process :: proc(process: os.Process) {
 	if err := os.process_kill(process); err != nil {
 		warn("[omf] process_kill:", os.error_string(err))
@@ -182,6 +197,7 @@ kill_process :: proc(process: os.Process) {
 }
 
 // reap_process 收掉一个已经被杀掉的进程，并把它的结束状态交回来。
+@(private)
 reap_process :: proc(process: os.Process) -> os.Process_State {
 	state, err := os.process_wait(process)
 	if err != nil {
@@ -192,6 +208,7 @@ reap_process :: proc(process: os.Process) -> os.Process_State {
 }
 
 // is_wait_timeout 判断 process_wait 的返回是不是"还活着"。
+@(private)
 is_wait_timeout :: proc(err: os.Error) -> bool {
 	if general, ok := err.(os.General_Error); ok {
 		return general == .Timeout
@@ -200,6 +217,7 @@ is_wait_timeout :: proc(err: os.Error) -> bool {
 }
 
 // run_bash 执行一次 bash 调用。返回给模型的文本，以及是否被用户打断。
+@(private)
 run_bash :: proc(
 	agent: ^Agent,
 	args: json.Value,
@@ -265,7 +283,7 @@ run_bash :: proc(
 	running := true
 	poll := 100 * time.Millisecond
 	for running {
-		if interrupt_pending() {
+		if agent_interrupt_pending(agent) {
 			kill_process(process)
 			state = reap_process(process)
 			close_file(output_file)
@@ -327,10 +345,13 @@ run_bash :: proc(
 }
 
 // TOOL_OUTPUT_LIMIT 是完整工具输出读回内存的上限：超过它只留头尾各一半。
+@(private)
 TOOL_OUTPUT_LIMIT :: 4_000_000
+@(private)
 TOOL_OUTPUT_HALF :: 2_000_000
 
 // read_tool_output 读工具输出；文件特别大时只留头 2MB 和尾 2MB，不整体读进内存。
+@(private)
 read_tool_output :: proc(path: string) -> string {
 	file, open_error := os.open(path, {.Read})
 	if open_error != nil {

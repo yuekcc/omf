@@ -1,5 +1,5 @@
 // 几个不依赖网络和终端的小测试：跑 `odin test omf`。
-package main
+package omf
 
 import "core:encoding/json"
 import "core:os"
@@ -48,10 +48,12 @@ test_provider_pair_calls :: proc(t: ^testing.T) {
 }
 
 // bytes_of 把一个字符串常量当成字节切片用，Parse 层的入口要的是 []byte。
+@(private)
 bytes_of :: proc(text: string) -> []byte {
 	return transmute([]byte)text
 }
 
+@(private)
 provider_call_item :: proc(call_id: string) -> json.Value {
 	call := new_object(5)
 	call["type"] = json.String("function_call")
@@ -178,7 +180,7 @@ test_global_config_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, broken.model, built_in.model)
 }
 
-// 目标：format_commas 与 zero_pad 的输出和 Python 的格式化一致。
+// 目标：format_commas 与 zero_pad 的输出格式。
 @(test)
 test_format_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, format_commas(0), "0")
@@ -297,16 +299,15 @@ test_config_rejects_bad_timeout :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.request_timeout_s, 600)
 }
 
-// 目标：Ctrl-C 的处理程序把标志置上，主循环看得到。
-// 方法：直接调用处理程序（它只做一次原子写），再清掉。
+// 目标：宿主要求中断后 agent 看得到，清掉后恢复。
 @(test)
 test_interrupt_flag :: proc(t: ^testing.T) {
-	clear_interrupt()
-	testing.expect(t, !interrupt_pending())
-	on_sigint(0)
-	testing.expect(t, interrupt_pending())
-	clear_interrupt()
-	testing.expect(t, !interrupt_pending())
+	agent: Agent
+	testing.expect(t, !agent_interrupt_pending(&agent))
+	agent_request_interrupt(&agent)
+	testing.expect(t, agent_interrupt_pending(&agent))
+	agent_clear_interrupt(&agent)
+	testing.expect(t, !agent_interrupt_pending(&agent))
 }
 
 // 目标：被打断的回合会给空着的调用补一条结果，transcript 仍然合法，状态回到 idle。
@@ -329,17 +330,6 @@ test_interrupted_repairs_transcript :: proc(t: ^testing.T) {
 	result, _ := object_of(agent.items[1])
 	testing.expect_value(t, obj_string(result, "output", ""), INTERRUPTED_RESULT)
 	testing.expect_value(t, agent.meta.status, STATUS_IDLE)
-}
-
-// 目标：clean 去掉终端控制序列和其余控制字符，保留换行与制表符。
-@(test)
-test_render_clean :: proc(t: ^testing.T) {
-	testing.expect_value(t, clean("plain\tline\n"), "plain\tline\n")
-	testing.expect_value(t, clean("\x1b[31mred\x1b[0m\n"), "red\n")
-	testing.expect_value(t, clean("\x1b]0;title\x07hi\x1b]0;t\x1b\\!"), "hi!")
-	testing.expect_value(t, clean("\x1b(Bx\x00\x07y\r"), "xy")
-	// 不完整的 CSI 不吞掉后面的普通字符。
-	testing.expect_value(t, clean("\x1b[12"), "[12")
 }
 
 // 目标：按 id 前缀找会话要求唯一匹配，session_latest 按 cwd 找最近会话。
@@ -470,37 +460,13 @@ test_missing_meta_keeps_transcript :: proc(t: ^testing.T) {
 	testing.expect(t, save_transcript(&first, true))
 
 	second := agent_new(home, true)
-	resumed := prepare_headless_task(&second, "after damage", true)
+	resumed := start(&second)
 	testing.expect(t, resumed)
-	testing.expect_value(t, len(second.items), 2)
+	testing.expect_value(t, len(second.items), 1)
 	first_item, _ := object_of(second.items[0])
 	content, _ := obj_array(first_item, "content")
 	part, _ := object_of(content[0])
 	testing.expect_value(t, obj_string(part, "text", ""), "keep me")
-}
-
-// 目标：续上 headless 会话时，新任务会作为新消息接上去，而不是被丢掉。
-@(test)
-test_headless_resume_adds_task :: proc(t: ^testing.T) {
-	temp, temp_error := os.temp_directory(context.allocator)
-	testing.expect_value(t, temp_error, os.Error(nil))
-	home := join_path(temp, fmt.aprintf("omf-test-{}", random_suffix(8)))
-	defer os.remove_all(home)
-
-	first := agent_new(home, false)
-	first.cfg = default_config(home, false)
-	append(&first.items, provider_note("old"))
-	testing.expect(t, save_transcript(&first, true))
-	save_meta(&first)
-
-	second := agent_new(home, false)
-	resumed := prepare_headless_task(&second, "new task", true)
-	testing.expect(t, resumed)
-	testing.expect_value(t, len(second.items), 2)
-	last, _ := object_of(second.items[1])
-	content, _ := obj_array(last, "content")
-	part, _ := object_of(content[0])
-	testing.expect_value(t, obj_string(part, "text", ""), "new task")
 }
 
 // 目标：同一轮里连续采纳两次 transcript 编辑，不会把第一次编辑的 item 再重复一次。
@@ -534,6 +500,7 @@ test_double_transcript_edit_no_duplicates :: proc(t: ^testing.T) {
 }
 
 // write_transcript_labels 把一个 item 列表写进 transcript.json，方便测试外部修改。
+@(private)
 write_transcript_labels :: proc(path: string, labels: []string) {
 	document := new_object(1)
 	items := new_array(len(labels))
