@@ -561,6 +561,7 @@ failure_text :: proc(api_error: Api_Error) -> string {
 run_turn :: proc(agent: ^Agent) -> Turn_Result {
 	start_turn := agent.meta.turn
 	empty_replies := 0
+	incomplete_replies := 0
 	for {
 		if agent_interrupt_pending(agent) {
 			return Turn_Result{status = STATUS_INTERRUPT}
@@ -601,8 +602,8 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			continue
 		}
 		empty_replies = 0
-		for item in digest.items {
-			append(&agent.items, item)
+		if !incomplete {
+			incomplete_replies = 0
 		}
 		if incomplete {
 			details := "null"
@@ -611,10 +612,23 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 					details = string(encoded)
 				}
 			}
+			incomplete_replies += 1
+			if incomplete_replies >= 3 {
+				return Turn_Result {
+					status = STATUS_ERROR,
+					summary = fmt.aprintf(
+						"the model response was incomplete 3 times: {}",
+						details,
+					),
+				}
+			}
 			append(
 				&agent.notes,
 				fmt.aprintf("[harness] the model response was cut off: {}", details),
 			)
+		}
+		for item in digest.items {
+			append(&agent.items, item)
 		}
 		if !is_blank(digest.text) {
 			fields := new_object(1)
