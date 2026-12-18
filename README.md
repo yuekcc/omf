@@ -167,7 +167,7 @@ ACP 侧的行为：
 
 - 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。不流式、不重试。
 - HTTP 请求走 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。中断请求通过 libcurl 的进度回调打断等待中的请求。
-- 内存：代码里都用默认分配器分配、不逐个释放；`omf-tui` 进程很短命，`omf-acp` 常驻时内存随会话长度增长。跑测试要加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
+- 内存：`omf` 里都用默认分配器分配、不逐个释放；`omf-tui` 进程很短命。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束整块释放；空闲会话只留目录和 id。跑测试要加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
 - Ctrl-C：宿主（`omf-tui`）用 C 库的 `signal` 或 Windows 的 `SetConsoleCtrlHandler` 调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。打断后照常补结果，把状态改回 idle，headless 退出码 130。提示符上按 Ctrl-C 只清掉当前这一行。Windows 交互模式下没有控制台时，先 `AttachConsole` 父进程的控制台，失败就 `AllocConsole` 新建一个并恢复原来的标准句柄。
 - 杀进程：超时或打断时 `os.process_kill` 只杀 shell 本身。要跑长时间任务，请自己 nohup 到后台并写日志。
 - 崩溃诊断：断言或越界失败时，宿主设置的断言处理程序先往 `.state/last_error.txt` 写一行诊断，然后按默认方式崩溃。
