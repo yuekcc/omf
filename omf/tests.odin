@@ -600,3 +600,205 @@ test_interrupt_stops_bash :: proc(t: ^testing.T) {
 	testing.expect(t, was_interrupted)
 	testing.expect(t, elapsed < 3)
 }
+
+// 目标：provider_digest 保留未知 item（如 reasoning），并把 refusal 文本算进回复。
+@(test)
+test_provider_digest_refusal_and_unknown :: proc(t: ^testing.T) {
+	response := `{
+		"status": "completed",
+		"output": [
+			{"type": "reasoning", "id": "rs_1", "encrypted_content": "abc"},
+			{"type": "message", "role": "assistant", "content": [
+				{"type": "refusal", "refusal": "I cannot help with that."}
+			]}
+		]
+	}`
+	value, parse_error := json.parse_string(response, .JSON5, true)
+	testing.expect_value(t, parse_error, json.Error.None)
+	digest := provider_digest(value)
+	testing.expect_value(t, len(digest.items), 2)
+	testing.expect_value(t, item_type(digest.items[0]), "reasoning")
+	testing.expect_value(t, digest.text, "I cannot help with that.")
+	message, _ := object_of(digest.items[1])
+	content, _ := obj_array(message, "content")
+	part, _ := object_of(content[0])
+	testing.expect_value(t, obj_string(part, "type", ""), "output_text")
+}
+
+// HTTP 桩：按顺序收下每个请求，回一个固定 JSON。
+@(private)
+Fake_Server :: struct {
+	sock:      net.TCP_Socket,
+	responses: []string,
+}
+
+@(private)
+parse_http_headers :: proc(headers: string) -> (content_length: int, expect_continue: bool) {
+	lower := strings.to_lower(headers, context.allocator)
+	defer delete(lower)
+	expect_continue = strings.contains(lower, "expect: 100-continue")
+	for line in strings.split_lines(lower) {
+		if strings.has_prefix(line, "content-length:") {
+			value := strings.trim_space(line[len("content-length:"):])
+			n := 0
+			for ch in value {
+				if ch < '0' || ch > '9' {
+					break
+				}
+				n = n * 10 + int(ch - '0')
+			}
+			return n, expect_continue
+		}
+	}
+	return 0, expect_continue
+}
+
+@(private)
+send_all :: proc(sock: net.TCP_Socket, data: []byte) {
+	written := 0
+	for written < len(data) {
+		n, send_error := net.send_tcp(sock, data[written:])
+		if send_error != nil || n <= 0 {
+			return
+		}
+		written += n
+	}
+}
+
+@(private)
+serve_fake :: proc(data: rawptr) {
+	server := cast(^Fake_Server)data
+	// 线程自己的临时分配器，别和其它线程共用。
+	context.temp_allocator = context.allocator
+	for response in server.responses {
+		client, _, accept_error := net.accept_tcp(server.sock)
+		if accept_error != nil {
+			return
+		}
+		buf := make([dynamic]u8, 0, 4096)
+		tmp: [4096]u8
+		header_end := -1
+		content_length := 0
+		sent_continue := false
+		for {
+			n, recv_error := net.recv_tcp(client, tmp[:])
+			if recv_error != nil || n <= 0 {
+				break
+			}
+			append(&buf, ..tmp[:n])
+			if header_end < 0 {
+				header_index := strings.index(string(buf[:]), "\r\n\r\n")
+				if header_index >= 0 {
+					header_end = header_index + 4
+					expect_continue := false
+					content_length, expect_continue = parse_http_headers(
+						string(buf[:header_index]),
+					)
+					if expect_continue && !sent_continue {
+						sent_continue = true
+						cont := "HTTP/1.1 100 Continue\r\n\r\n"
+						send_all(client, transmute([]byte)cont)
+					}
+				}
+			}
+			if header_end >= 0 && len(buf) >= header_end + content_length {
+				break
+			}
+		}
+		reply := fmt.aprintf(
+			"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+			len(response),
+			response,
+		)
+		send_all(client, transmute([]byte)reply)
+		net.close(client)
+	}
+}
+
+// 目标：run_turn 跑完“调用 bash -> 拿到结果 -> 再问模型 -> 结束”的一整轮。
+@(test)
+test_run_turn_tool_loop :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-turn-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	defer net.close(server_sock)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+	first_response :=
+		`{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"running"}]},{"type":"function_call","id":"fc1","call_id":"call_1","name":"bash","arguments":"{\"command\":\"echo hi\"}"}]}`
+	second_response :=
+		`{"id":"r2","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"all done"}]}]}`
+	responses := [?]string{first_response, second_response}
+	server := Fake_Server{sock = server_sock, responses = responses[:]}
+	server_thread := thread.create_and_start_with_data(&server, serve_fake)
+
+	agent := agent_new(home, false)
+	testing.expect(t, !start(&agent))
+	agent.cfg.workdir = workdir
+	agent.cfg.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	agent.cfg.request_timeout_s = 5
+	ask(&agent, "say hi")
+	result := run_turn(&agent)
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+
+	testing.expect_value(t, result.status, STATUS_DONE)
+	testing.expect_value(t, result.summary, "all done")
+	found_output := false
+	for item in agent.items {
+		if item_type(item) == "function_call_output" {
+			object, _ := object_of(item)
+			if strings.contains(obj_string(object, "output", ""), "hi") {
+				found_output = true
+			}
+		}
+	}
+	testing.expect(t, found_output)
+}
+
+// 目标：连续 3 次 incomplete 响应会以错误结束，不会无限重试。
+@(test)
+test_incomplete_replies_stop :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-inc-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	defer net.close(server_sock)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+	one_incomplete :=
+		`{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"part"}]}]}`
+	responses := [?]string{one_incomplete, one_incomplete, one_incomplete}
+	server := Fake_Server{sock = server_sock, responses = responses[:]}
+	server_thread := thread.create_and_start_with_data(&server, serve_fake)
+
+	agent := agent_new(home, true)
+	testing.expect(t, !start(&agent))
+	agent.cfg.workdir = workdir
+	agent.cfg.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	agent.cfg.request_timeout_s = 5
+	ask(&agent, "write a lot")
+	result := run_turn(&agent)
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+
+	testing.expect_value(t, result.status, STATUS_ERROR)
+	testing.expect(t, strings.contains(result.summary, "incomplete"))
+}
