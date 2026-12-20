@@ -5,8 +5,9 @@
 - `omf`：agent SDK。实现 agent loop、会话目录、skills、bash 工具和 Responses API 客户端。它不访问终端、不读取命令行参数、不安装信号处理程序。
 - `omf-tui`：命令行与交互入口。负责参数解析、交互循环、headless 运行、终端输出、Ctrl-C 和结果文件。
 - `omf-acp`：ACP（Agent Client Protocol）适配器，让 Zed 等支持 ACP 的编辑器通过 stdio 集成 omf。
+- `lineedit`：交互行编辑库，供 `omf-tui` 按行读取交互输入；非 tty 的管道输入走按行读取。
 
-依赖只有 Odin 自带库（`core`）和 vendor 库。模型接口用 OpenAI Responses API，HTTP 请求使用 `vendor:curl`（libcurl），不调用外部 `curl`。
+复制来的 `lineedit` 和 `omf` 系列都只用 Odin 自带库（`core` / `base`）；模型接口用 OpenAI Responses API，HTTP 请求使用 `vendor:curl`（libcurl），不调用外部 `curl`。
 
 ## 编译与运行
 
@@ -55,7 +56,7 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | --- | --- |
 | `agent.odin` | agent loop、会话状态读写、transcript 采纳、事件向外发、中断标志、meta |
 | `session.odin` | 会话目录、会话级 config.json 与 `$OMF_HOME/config.json`、会话查找 |
-| `skills.odin` | SKILL.md front matter、skills 查找顺序、system prompt 分节、`/名称` 展开 |
+| `skills.odin` | SKILL.md front matter、skills 查找顺序、system prompt 分节、`skill:名称` 展开 |
 | `tools.odin` | bash 工具定义与执行、超时、输出截断 |
 | `providers.odin` | Responses API 客户端（libcurl）、item 构造与回复解析、空调用补齐 |
 | `images.odin` | 消息里的图片路径识别、MIME 嗅探、`data:` URL |
@@ -83,7 +84,11 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | `main.odin` | stdio 上的 JSON-RPC 2.0 循环、`initialize` / `session/new` / `session/prompt` / `session/cancel`、把 SDK 事件翻译成 `session/update` |
 | `tests.odin` | ACP 侧的 `@(test)` 小测试：prompt 拼接、file URI、初始化结果、停止原因映射 |
 
-依赖方向是单向的。`omf-tui` 和 `omf-acp` 导入 `omf`，`omf` 不引用它们。`omf` 也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏。会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
+### `lineedit`（行编辑器）
+
+来自 ap 项目的独立行编辑库，接口见 `lineedit/README.md`。只有 `omf-tui` 交互模式使用：tty 上使用行编辑、历史、补全和 raw 模式；补全菜单中，`/` 同时列出内置命令和 `skill:名称`（继续输入 `/s` 等只筛选内置命令，输入 `skill:` 或它的前缀只筛选 skill）；非 tty 时按行读取管道输入。`omf-acp` 走 stdio 协议流，不用行编辑器。
+
+依赖方向是单向的。`omf-tui` 和 `omf-acp` 导入 `omf`，`omf-tui` 还导入 `lineedit`；`omf` 和 `lineedit` 不引用它们。`omf` 也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏。会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
 
 ## SDK 宿主接口
 
@@ -169,7 +174,7 @@ ACP 侧的行为：
 
 程序把记忆文件的内容放在 `<append_context path="...">` 里，没有内容的节不出现。把 `"context_files": false` 写入 `config.json` 可以关闭这两节记忆。
 
-带 `disable-model-invocation: true` 的 skill 不会出现在这个块里，但用户仍可以在交互模式里用 `/名称` 调用它。在交互模式里输入 `/名称 参数`，等同于让模型读取这个 skill 的文件并照做。`--skills` 列出找到的 skill 和查找目录。
+带 `disable-model-invocation: true` 的 skill 不会出现在这个块里，但用户仍可以在交互模式里用 `skill:名称` 调用它。在交互模式里输入 `skill:名称 参数`，等同于让模型读取这个 skill 的文件并照做。`--skills` 列出找到的 skill 和查找目录。
 
 ## 图片
 
@@ -182,7 +187,7 @@ ACP 侧的行为：
 - 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。不流式、不重试。
 - HTTP 请求使用 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。程序通过 libcurl 的进度回调结束正在等待的请求。
 - 内存：`omf` 里都用默认分配器分配、不逐个释放。`omf-tui` 进程运行时间短。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束后整体释放。空闲会话只保留目录和 id。运行测试时加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
-- Ctrl-C：宿主（`omf-tui`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。在提示符处按 Ctrl-C 只清除当前这一行。在 Windows 交互模式下没有控制台时，程序先调用 `AttachConsole` 附加到父进程的控制台。这一步失败时，程序调用 `AllocConsole` 新建控制台，并恢复原来的标准句柄。
+- Ctrl-C：宿主（`omf-tui`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。在提示符处按 Ctrl-C 只清除当前这一行：tty 上由 lineedit 在 raw 模式里收到 Cancel，离开 raw 后（模型回合运行期间）由信号处理程序触发中断。在 Windows 交互模式下没有控制台时，程序先调用 `AttachConsole` 附加到父进程的控制台。这一步失败时，程序调用 `AllocConsole` 新建控制台，并恢复原来的标准句柄。
 - 终止进程：超时或中断时，`os.process_kill` 只终止 shell 本身。要运行长时间任务时，请自行用 nohup 在后台启动它。请把输出写到日志文件。
 - 崩溃诊断：断言失败或越界访问时，宿主设置的断言处理程序往 `.state/last_error.txt` 写一行诊断。随后程序按默认方式崩溃。
 - 时间：会话 id 和日志时间按本地时区格式化。Windows 上用 `FileTimeToSystemTime` 和 `SystemTimeToTzSpecificLocalTime`，POSIX 上用 `localtime_r`；格式串只支持 `%Y %m %d %H %M %S` 和 `%%`，由 `omf/util.odin` 的 `local_stamp` 拼出来。`meta.json` 的 `t0` 是 Unix 秒。
@@ -211,4 +216,5 @@ odin check omf-acp -vet
 odin test omf -define:ODIN_TEST_TRACK_MEMORY=false
 odin test omf-tui -define:ODIN_TEST_TRACK_MEMORY=false
 odin test omf-acp -define:ODIN_TEST_TRACK_MEMORY=false
+odin test lineedit -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false
 ```
