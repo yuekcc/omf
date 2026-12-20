@@ -159,20 +159,12 @@ text_chunk_update :: proc(session_update: string, text: string) -> json.Object {
 	return update
 }
 
-// send_message_chunk 把一段助手文字作为 agent_message_chunk 发给编辑器。
-send_message_chunk :: proc(session: ^Session, text: string) {
-	if len(text) == 0 {
+// send_chunk 把一段文本作为指定类型的 session/update 内容发给编辑器。
+send_chunk :: proc(session: ^Session, kind: string, text: string) {
+	if len(strings.trim_space(text)) == 0 {
 		return
 	}
-	send_update(session, text_chunk_update("agent_message_chunk", text))
-}
-
-// send_thought_chunk 把一段思考摘要作为 agent_thought_chunk 发给编辑器。
-send_thought_chunk :: proc(session: ^Session, text: string) {
-	if len(text) == 0 {
-		return
-	}
-	send_update(session, text_chunk_update("agent_thought_chunk", text))
+	send_update(session, text_chunk_update(kind, text))
 }
 
 // --- 内容解析 ---
@@ -311,10 +303,6 @@ initialize_result :: proc() -> json.Object {
 	return result
 }
 
-handle_initialize :: proc(id: json.Value) {
-	send_result(id, initialize_result())
-}
-
 // --- 事件到 ACP 更新 ---
 
 truncate_for_display :: proc(text: string, limit: int) -> string {
@@ -388,20 +376,16 @@ acp_event_handler :: proc(user_data: rawptr, event: omf.Agent_Event) {
 		send_update(session, update)
 		session.current_tool_call_id = ""
 	case .Thought:
-		if len(strings.trim_space(event.text)) > 0 {
-			send_thought_chunk(session, event.text)
-		}
+		send_chunk(session, "agent_thought_chunk", event.text)
 	case .Reply:
-		if len(strings.trim_space(event.text)) > 0 {
-			send_message_chunk(session, event.text)
-		}
+		send_chunk(session, "agent_message_chunk", event.text)
 	case .Notice:
 		if len(strings.trim_space(event.text)) > 0 {
-			send_message_chunk(session, strings.concatenate({"[omf] ", event.text}))
+			send_chunk(session, "agent_message_chunk", strings.concatenate({"[omf] ", event.text}))
 		}
 	case .Error:
 		if len(strings.trim_space(event.text)) > 0 {
-			send_message_chunk(session, fmt.aprintf("[omf error] {}", event.text))
+			send_chunk(session, "agent_message_chunk", fmt.aprintf("[omf error] {}", event.text))
 		}
 	}
 }
@@ -563,10 +547,9 @@ prompt_worker :: proc(data: rawptr) {
 			send_update(session, update)
 			session.current_tool_call_id = ""
 		}
-	} else if (result.status == omf.STATUS_DONE || result.status == omf.STATUS_REPLIED) &&
-	   len(strings.trim_space(result.summary)) > 0 {
+	} else if result.status == omf.STATUS_DONE || result.status == omf.STATUS_REPLIED {
 		// 最后一轮回复没有经过 Reply 事件，直接作为助手消息发出去。
-		send_message_chunk(session, result.summary)
+		send_chunk(session, "agent_message_chunk", result.summary)
 	}
 	omf.agent_clear_interrupt(agent)
 	if result.status == omf.STATUS_ERROR {
@@ -606,7 +589,7 @@ handle_message :: proc(message: json.Value) {
 	switch method {
 	case "initialize":
 		if has_id {
-			handle_initialize(id_value)
+			send_result(id_value, initialize_result())
 		}
 	case "session/new":
 		if has_id {

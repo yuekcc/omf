@@ -26,15 +26,10 @@ console_ctrl_handler :: proc "system" (ctrl_type: win.DWORD) -> win.BOOL {
 	}
 }
 
-// install_console_ctrl_handler 注册控制台事件处理程序。
-// Windows 的 Ctrl-C 是控制台事件，不走 signal(SIGINT)。
-install_console_ctrl_handler :: proc() -> bool {
-	return bool(win.SetConsoleCtrlHandler(console_ctrl_handler, win.TRUE))
-}
-
 // install_interrupt_handler 在 Windows 上只靠控制台事件收 Ctrl-C。
+// Windows 的 Ctrl-C 是控制台事件，不走 signal(SIGINT)。
 install_interrupt_handler :: proc() {
-	if !install_console_ctrl_handler() {
+	if !bool(win.SetConsoleCtrlHandler(console_ctrl_handler, win.TRUE)) {
 		omf.warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
 	}
 }

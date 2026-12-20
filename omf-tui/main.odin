@@ -14,6 +14,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:unicode"
 import "core:unicode/utf8"
@@ -126,41 +127,28 @@ parse_args :: proc(argv: []string) -> (Args, bool) {
 			args.list_skills = true
 		case "-c", "--continue":
 			args.cont = true
-		case "-p", "--print":
+		case "-p", "--print", "--resume", "--model", "--api-base", "--workdir":
 			value, ok := option_value(argv, &index, attached, has_attached, argument)
 			if !ok {
 				return args, false
 			}
-			args.print_task = value
-			args.has_print_task = true
-		case "--resume":
-			value, ok := option_value(argv, &index, attached, has_attached, argument)
-			if !ok {
-				return args, false
+			switch argument {
+			case "-p", "--print":
+				args.print_task = value
+				args.has_print_task = true
+			case "--resume":
+				args.resume = value
+				args.has_resume = true
+			case "--model":
+				args.model = value
+				args.has_model = true
+			case "--api-base":
+				args.api_base = value
+				args.has_api_base = true
+			case "--workdir":
+				args.workdir = value
+				args.has_workdir = true
 			}
-			args.resume = value
-			args.has_resume = true
-		case "--model":
-			value, ok := option_value(argv, &index, attached, has_attached, argument)
-			if !ok {
-				return args, false
-			}
-			args.model = value
-			args.has_model = true
-		case "--api-base":
-			value, ok := option_value(argv, &index, attached, has_attached, argument)
-			if !ok {
-				return args, false
-			}
-			args.api_base = value
-			args.has_api_base = true
-		case "--workdir":
-			value, ok := option_value(argv, &index, attached, has_attached, argument)
-			if !ok {
-				return args, false
-			}
-			args.workdir = value
-			args.has_workdir = true
 		case:
 			if len(argument) > 0 && argument[0] == '-' && argument != "-" {
 				omf.warn(fmt.aprintf("omf: unrecognized argument: {}", argument))
@@ -336,16 +324,13 @@ completer_state_init :: proc(state: ^Completer_State, cwd: string) {
 		if description == "" {
 			description = "(no description)"
 		}
-		text, text_error := strings.concatenate({omf.SKILL_PREFIX, skill.name}, context.allocator)
-		if text_error != nil {
-			continue
-		}
-		desc, desc_error := strings.clone(description, context.allocator)
-		if desc_error != nil {
-			delete(text)
-			continue
-		}
-		append(&state.skills, Command_Info{text = text, description = desc})
+		append(
+			&state.skills,
+			Command_Info {
+				text = strings.concatenate({omf.SKILL_PREFIX, skill.name}),
+				description = strings.clone(description),
+			},
+		)
 	}
 }
 
@@ -363,16 +348,13 @@ append_completion :: proc(out: ^[dynamic]lineedit.Completion, command: Command_I
 			return
 		}
 	}
-	text, text_error := strings.clone(command.text, context.allocator)
-	if text_error != nil {
-		return
-	}
-	desc, desc_error := strings.clone(command.description, context.allocator)
-	if desc_error != nil {
-		delete(text)
-		return
-	}
-	append(out, lineedit.Completion{text = text, description = desc})
+	append(
+		out,
+		lineedit.Completion {
+			text = strings.clone(command.text),
+			description = strings.clone(command.description),
+		},
+	)
 }
 
 // fuzzy_score 按子序列模糊匹配候选文本，不区分大小写。
@@ -430,15 +412,9 @@ collect_matches :: proc(
 
 // sort_matches 按分数从高到低稳定排序，同分保留候选原顺序。
 sort_matches :: proc(matches: []Scored_Command) {
-	for i in 1 ..< len(matches) {
-		item := matches[i]
-		j := i - 1
-		for j >= 0 && matches[j].score < item.score {
-			matches[j + 1] = matches[j]
-			j -= 1
-		}
-		matches[j + 1] = item
-	}
+	slice.stable_sort_by(matches, proc(a, b: Scored_Command) -> bool {
+		return a.score > b.score
+	})
 }
 
 // command_complete 只补全整行就是一个命令的情况；带空格参数后不再补全。
@@ -456,11 +432,8 @@ command_complete :: proc(
 	if len(token) == 0 || token[0] != '/' {
 		return
 	}
-	for i in 0 ..< len(token) {
-		switch token[i] {
-		case ' ', '\t', '\n', '\r':
-			return
-		}
+	if strings.index_any(token, " \t\n\r") >= 0 {
+		return
 	}
 	matches := make([dynamic]Scored_Command)
 	defer delete(matches)
@@ -550,7 +523,7 @@ run_interactive :: proc(agent: ^omf.Agent) -> int {
 		if omf.agent_interrupt_pending(agent) {
 			omf.agent_clear_interrupt(agent)
 		}
-		text := strings.trim_space(line)
+		text := strings.clone(strings.trim_space(line))
 		delete(line)
 		if len(text) == 0 {
 			continue
@@ -565,6 +538,7 @@ run_interactive :: proc(agent: ^omf.Agent) -> int {
 				message = expanded
 			}
 			result := omf.submit(agent, message)
+			summary := strings.trim_space(result.summary)
 			switch result.status {
 			case omf.STATUS_INTERRUPT:
 				omf.interrupted(agent)
@@ -573,11 +547,11 @@ run_interactive :: proc(agent: ^omf.Agent) -> int {
 			case omf.STATUS_ERROR:
 				omf.agent_observe(agent, omf.Agent_Event{kind = .Error, text = result.summary})
 			case omf.STATUS_DONE, omf.STATUS_REPLIED:
-				if len(strings.trim_space(result.summary)) > 0 {
+				if len(summary) > 0 {
 					omf.agent_observe(agent, omf.Agent_Event{kind = .Reply, text = result.summary})
 				}
 			case:
-				if len(strings.trim_space(result.summary)) > 0 {
+				if len(summary) > 0 {
 					omf.agent_observe(
 						agent,
 						omf.Agent_Event{kind = .Notice, text = fmt.aprintf("[harness] {}", result.summary)},

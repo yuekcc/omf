@@ -92,17 +92,12 @@ is_stripped_control :: proc(b: byte) -> bool {
 // headless 运行时把工具活动打到 stderr，把 stdout 留给最终回复。
 Renderer :: struct {
 	stream:      ^os.File,
-	enabled:     bool,
 	show_output: bool,
 	show_reply:  bool,
 }
 
-// say 打印一行；流已经关掉时也没什么可做的，静默跳过。
-// gray 为真且流连着终端时用灰色；重定向到文件时不输出转义码。
+// say 打印一行；gray 为真且流连着终端时用灰色，重定向到文件时不输出转义码。
 renderer_say :: proc(renderer: ^Renderer, text: string, gray := false) {
-	if !renderer.enabled {
-		return
-	}
 	// 写不出去（比如管道被关掉）也没有补救手段，静默跳过。
 	if gray && terminal.is_terminal(renderer.stream) {
 		fmt.fprintf(renderer.stream, "\x1b[90m{}\x1b[0m\n", clean(text))
@@ -158,6 +153,7 @@ renderer_banner :: proc(renderer: ^Renderer, agent: ^omf.Agent, resumed: bool) {
 	if resumed {
 		state = "resumed"
 	}
+	workdir := omf.agent_workdir(agent)
 	first_line := fmt.aprintf(
 		"omf | {} session {}",
 		state,
@@ -166,24 +162,21 @@ renderer_banner :: proc(renderer: ^Renderer, agent: ^omf.Agent, resumed: bool) {
 	renderer_say(renderer, first_line)
 	renderer_say(
 		renderer,
-		fmt.aprintf("model {} | workdir {}", omf.agent_model(agent), omf.agent_workdir(agent)),
+		fmt.aprintf("model {} | workdir {}", omf.agent_model(agent), workdir),
 	)
 	renderer_say(renderer, fmt.aprintf("transcript {}", omf.transcript_path(agent)))
 	renderer_say(renderer, "Type /quit to exit, /status for counters, /help for commands.")
 	renderer_say(renderer, "")
-	renderer_say(
-		renderer,
-		strings.trim_right(skills_banner(omf.agent_workdir(agent)), "\n"),
-	)
+	renderer_say(renderer, strings.trim_right(skills_banner(workdir), "\n"))
 	renderer_say(renderer, "")
 }
 
 // stdout_renderer 是交互模式的默认渲染器。
 stdout_renderer :: proc() -> Renderer {
-	return Renderer{stream = os.stdout, enabled = true, show_output = true, show_reply = true}
+	return Renderer{stream = os.stdout, show_output = true, show_reply = true}
 }
 
 // stderr_renderer 是 headless 模式的默认渲染器：stdout 只留最终回复。
 stderr_renderer :: proc() -> Renderer {
-	return Renderer{stream = os.stderr, enabled = true, show_output = true, show_reply = false}
+	return Renderer{stream = os.stderr, show_output = true, show_reply = false}
 }
