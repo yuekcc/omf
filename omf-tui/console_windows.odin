@@ -2,6 +2,7 @@
 package main
 
 import win "core:sys/windows"
+import omf "../omf"
 
 foreign import kernel32 "system:Kernel32.lib"
 
@@ -26,9 +27,16 @@ console_ctrl_handler :: proc "system" (ctrl_type: win.DWORD) -> win.BOOL {
 }
 
 // install_console_ctrl_handler 注册控制台事件处理程序。
-// Windows 的 Ctrl-C 是控制台事件，重置标志走这里，不走 signal(SIGINT)。
+// Windows 的 Ctrl-C 是控制台事件，不走 signal(SIGINT)。
 install_console_ctrl_handler :: proc() -> bool {
 	return bool(win.SetConsoleCtrlHandler(console_ctrl_handler, win.TRUE))
+}
+
+// install_interrupt_handler 在 Windows 上只靠控制台事件收 Ctrl-C。
+install_interrupt_handler :: proc() {
+	if !install_console_ctrl_handler() {
+		omf.warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
+	}
 }
 
 // ensure_console 确保交互会话有一个控制台可以送 Ctrl-C。

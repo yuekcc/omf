@@ -13,7 +13,6 @@ package main
 import "base:intrinsics"
 import "base:runtime"
 import "core:bufio"
-import "core:c/libc"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -39,20 +38,6 @@ on_sigint :: proc "c" (_: i32) {
 	agent := intrinsics.atomic_load(&active_agent)
 	if agent != nil {
 		omf.agent_request_interrupt(agent)
-	}
-}
-
-install_interrupt_handler :: proc() {
-	// SIG_ERR 才会失败；新进程拿到的"上一个处理程序"是 SIG_DFL，也就是 0。
-	previous := libc.signal(libc.SIGINT, on_sigint)
-	if cast(rawptr)previous == libc.SIG_ERR {
-		omf.warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
-	}
-	when ODIN_OS == .Windows {
-		// Windows 的 Ctrl-C 是控制台事件，不走 signal(SIGINT)。
-		if !install_console_ctrl_handler() {
-			omf.warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
-		}
 	}
 }
 

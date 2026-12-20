@@ -73,6 +73,7 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | `render.odin` | 朴素终端渲染：把 SDK 事件写到 stdout 或 stderr，并去掉控制序列 |
 | `skills_display.odin` | `--skills` 与 `/skills` 的清单，供用户阅读 |
 | `console_windows.odin` | Windows 控制台绑定（`AttachConsole` / `AllocConsole`）与控制台事件处理程序 |
+| `signal_posix.odin` | POSIX 上的 Ctrl-C 信号处理程序（`core:sys/posix`） |
 | `tests.odin` | TUI 侧的 `@(test)` 小测试：参数解析、渲染清洗、信号处理、headless 续会话 |
 
 ### `omf-acp`（ACP 适配器）
@@ -181,7 +182,7 @@ ACP 侧的行为：
 - 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。不流式、不重试。
 - HTTP 请求使用 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。程序通过 libcurl 的进度回调结束正在等待的请求。
 - 内存：`omf` 里都用默认分配器分配、不逐个释放。`omf-tui` 进程运行时间短。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束后整体释放。空闲会话只保留目录和 id。运行测试时加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
-- Ctrl-C：宿主（`omf-tui`）用 C 库的 `signal` 或 Windows 的 `SetConsoleCtrlHandler` 调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。在提示符处按 Ctrl-C 只清除当前这一行。在 Windows 交互模式下没有控制台时，程序先调用 `AttachConsole` 附加到父进程的控制台。这一步失败时，程序调用 `AllocConsole` 新建控制台，并恢复原来的标准句柄。
+- Ctrl-C：宿主（`omf-tui`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。在提示符处按 Ctrl-C 只清除当前这一行。在 Windows 交互模式下没有控制台时，程序先调用 `AttachConsole` 附加到父进程的控制台。这一步失败时，程序调用 `AllocConsole` 新建控制台，并恢复原来的标准句柄。
 - 终止进程：超时或中断时，`os.process_kill` 只终止 shell 本身。要运行长时间任务时，请自行用 nohup 在后台启动它。请把输出写到日志文件。
 - 崩溃诊断：断言失败或越界访问时，宿主设置的断言处理程序往 `.state/last_error.txt` 写一行诊断。随后程序按默认方式崩溃。
 - 时间：会话 id 和日志时间按本地时区格式化。Windows 上用 `FileTimeToSystemTime` 和 `SystemTimeToTzSpecificLocalTime`，POSIX 上用 `localtime_r`；格式串只支持 `%Y %m %d %H %M %S` 和 `%%`，由 `omf/util.odin` 的 `local_stamp` 拼出来。`meta.json` 的 `t0` 是 Unix 秒。
