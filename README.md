@@ -56,7 +56,7 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | --- | --- |
 | `agent.odin` | agent loop、会话状态读写、transcript 采纳、事件向外发、中断标志、meta |
 | `session.odin` | 会话目录、会话级 config.json 与 `$OMF_HOME/config.json`、会话查找 |
-| `skills.odin` | SKILL.md front matter、skills 查找顺序、system prompt 分节、`skill:名称` 展开 |
+| `skills.odin` | SKILL.md front matter、skills 查找顺序、system prompt 分节、`/skill:名称` 展开 |
 | `tools.odin` | bash 工具定义与执行、超时、输出截断 |
 | `providers.odin` | Responses API 客户端（libcurl）、item 构造与回复解析、空调用补齐 |
 | `images.odin` | 消息里的图片路径识别、MIME 嗅探、`data:` URL |
@@ -174,7 +174,7 @@ ACP 侧的行为：
 
 程序把记忆文件的内容放在 `<append_context path="...">` 里，没有内容的节不出现。把 `"context_files": false` 写入 `config.json` 可以关闭这两节记忆。
 
-带 `disable-model-invocation: true` 的 skill 不会出现在这个块里，但用户仍可以在交互模式里用 `skill:名称` 调用它。在交互模式里输入 `skill:名称 参数`，等同于让模型读取这个 skill 的文件并照做。`--skills` 列出找到的 skill 和查找目录。
+带 `disable-model-invocation: true` 的 skill 不会出现在这个块里，但用户仍可以在交互模式里用 `/skill:名称` 调用它。在交互模式里输入 `/skill:名称 参数`，等同于让模型读取这个 skill 的文件并照做。`--skills` 列出找到的 skill 和查找目录。
 
 ## 图片
 

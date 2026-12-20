@@ -21,7 +21,7 @@ DESCRIPTION_LIMIT :: 500
 @(private)
 SKILL_PROMPT_INTRO :: `If a skill in <available_skills> applies to the current task, read its SKILL.md first with bash using the path in <location>. Then do the steps in the skill. If more than one skill applies, select the most accurate one. If no skill applies, do not read a skill. The skill can give a relative path. Make an absolute path from the directory of that SKILL.md before you use it.
 
-The user can also start a skill with skill:<skill_name>. If <skill_name> matches the name of a skill exactly, use that skill in the same way.`
+The user can also start a skill with /skill:<skill_name>. If <skill_name> matches the name of a skill exactly, use that skill in the same way.`
 
 // Skill 是清单里的一条：上下文里只放名字、描述和路径。
 Skill :: struct {
@@ -126,7 +126,7 @@ collapse_spaces :: proc(text: string) -> string {
 }
 
 // model_invocation_allowed 读 disable-model-invocation：设成 true/yes/1 的 skill
-// 仍然能由人用 skill:名称 调用，但不进模型的上下文。
+// 仍然能由人用 /skill:名称 调用，但不进模型的上下文。
 @(private)
 model_invocation_allowed :: proc(value: string) -> bool {
 	lower := strings.to_lower(value, context.temp_allocator)
@@ -413,10 +413,10 @@ build_system_prompt :: proc(base, cwd: string, load_context: bool) -> string {
 	return strings.to_string(b)
 }
 
-// SKILL_PREFIX 是人类调用 skill 时的前缀：skill:名称。
-SKILL_PREFIX :: "skill:"
+// SKILL_PREFIX 是人类调用 skill 时的前缀：/skill:名称。
+SKILL_PREFIX :: "/skill:"
 
-// expand 把 `skill:名称 参数` 变成"读这个 skill 的文件并照做"；不是 skill 时返回 false。
+// expand 把 `/skill:名称 参数` 变成"读这个 skill 的文件并照做"；不是 skill 时返回 false。
 expand_skill :: proc(cwd: string, text: string) -> (string, bool) {
 	space := strings.index(text, " ")
 	name := text

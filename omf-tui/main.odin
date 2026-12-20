@@ -27,7 +27,7 @@ HELP :: `commands:
   /skills          list the skills this session is told about
   /transcript      show the transcript file path
   /help            this text
-Any other argument that starts with skill:<name> is sent as the message that asks for that skill. Anything else goes to the model.`
+Any other argument that starts with /skill:<name> is sent as the message that asks for that skill. Anything else goes to the model.`
 
 // --- 中断 ---
 
