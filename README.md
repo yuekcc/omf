@@ -86,7 +86,7 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 
 ### `lineedit`（行编辑器）
 
-来自 ap 项目的独立行编辑库，接口见 `lineedit/README.md`。只有 `omf-tui` 交互模式使用：tty 上使用行编辑、历史、补全和 raw 模式；补全菜单中，`/` 同时列出内置命令和 `skill:名称`（继续输入 `/s` 等只筛选内置命令，输入 `skill:` 或它的前缀只筛选 skill）；非 tty 时按行读取管道输入。`omf-acp` 走 stdio 协议流，不用行编辑器。
+来自 ap 项目的独立行编辑库，接口见 `lineedit/README.md`。只有 `omf-tui` 交互模式使用：tty 上使用行编辑、历史、补全和 raw 模式；补全只认 `/` 开头的输入，去掉斜杠后按子序列模糊匹配内置命令和 `/skill:名称`（不区分大小写，连续和词首命中排在前面）；单独的 `/` 列出全部；非 tty 时按行读取管道输入。`omf-acp` 走 stdio 协议流，不用行编辑器。
 
 依赖方向是单向的。`omf-tui` 和 `omf-acp` 导入 `omf`，`omf-tui` 还导入 `lineedit`；`omf` 和 `lineedit` 不引用它们。`omf` 也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏。会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
 

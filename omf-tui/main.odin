@@ -15,6 +15,8 @@ import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:unicode"
+import "core:unicode/utf8"
 import lineedit "../lineedit"
 import omf "../omf"
 
@@ -373,8 +375,75 @@ append_completion :: proc(out: ^[dynamic]lineedit.Completion, command: Command_I
 	append(out, lineedit.Completion{text = text, description = desc})
 }
 
+// fuzzy_score 按子序列模糊匹配候选文本，不区分大小写。
+// 连续命中和词首命中加分，用来把更接近的候选排在前面。
+fuzzy_score :: proc(text: string, query: string) -> (score: int, matched: bool) {
+	if len(query) == 0 {
+		return 0, true
+	}
+	qi := 0
+	prev_matched := false
+	prev_boundary := true
+	for r in text {
+		if qi >= len(query) {
+			break
+		}
+		qr, qsize := utf8.decode_rune_in_string(query[qi:])
+		if qsize <= 0 {
+			break
+		}
+		if unicode.to_lower(r) == unicode.to_lower(qr) {
+			score += 1
+			if prev_matched {
+				score += 4
+			}
+			if prev_boundary {
+				score += 3
+			}
+			qi += qsize
+			prev_matched = true
+		} else {
+			prev_matched = false
+		}
+		prev_boundary = r == '/' || r == ':' || r == '-' || r == '_' || r == ' '
+	}
+	return score, qi == len(query)
+}
+
+Scored_Command :: struct {
+	command: Command_Info,
+	score:   int,
+}
+
+collect_matches :: proc(
+	matches: ^[dynamic]Scored_Command,
+	commands: []Command_Info,
+	token: string,
+) {
+	for command in commands {
+		score, matched := fuzzy_score(command.text, token)
+		if matched {
+			append(matches, Scored_Command{command = command, score = score})
+		}
+	}
+}
+
+// sort_matches 按分数从高到低稳定排序，同分保留候选原顺序。
+sort_matches :: proc(matches: []Scored_Command) {
+	for i in 1 ..< len(matches) {
+		item := matches[i]
+		j := i - 1
+		for j >= 0 && matches[j].score < item.score {
+			matches[j + 1] = matches[j]
+			j -= 1
+		}
+		matches[j + 1] = item
+	}
+}
+
 // command_complete 只补全整行就是一个命令的情况；带空格参数后不再补全。
-// /前缀 补内置命令，单独的 / 还会列出所有 skill:名称；skill:前缀补 skill 名称。
+// 只认 / 开头的输入：去掉斜杠后模糊匹配内置命令和 /skill:名称；
+// 单独的 / 查询为空，会列出所有候选。
 command_complete :: proc(
 	ctx: rawptr,
 	line: string,
@@ -384,7 +453,7 @@ command_complete :: proc(
 	_ = cursor
 	state := cast(^Completer_State)ctx
 	token := strings.trim_left_space(line)
-	if len(token) == 0 {
+	if len(token) == 0 || token[0] != '/' {
 		return
 	}
 	for i in 0 ..< len(token) {
@@ -393,23 +462,14 @@ command_complete :: proc(
 			return
 		}
 	}
-	if token[0] == '/' {
-		for command in INTERACTIVE_COMMANDS {
-			if strings.has_prefix(command.text, token) {
-				append_completion(out, command)
-			}
-		}
-		if token == "/" {
-			for skill in state.skills {
-				append_completion(out, skill)
-			}
-		}
-		return
-	}
-	for skill in state.skills {
-		if strings.has_prefix(skill.text, token) {
-			append_completion(out, skill)
-		}
+	matches := make([dynamic]Scored_Command)
+	defer delete(matches)
+	query := token[1:]
+	collect_matches(&matches, INTERACTIVE_COMMANDS[:], query)
+	collect_matches(&matches, state.skills[:], query)
+	sort_matches(matches[:])
+	for item in matches {
+		append_completion(out, item.command)
 	}
 }
 

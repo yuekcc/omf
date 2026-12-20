@@ -96,7 +96,7 @@ reset_completions :: proc(out: ^[dynamic]lineedit.Completion) {
 test_command_complete :: proc(t: ^testing.T) {
 	state := Completer_State{}
 	defer completer_state_destroy(&state)
-	demo_text, demo_text_error := strings.clone("skill:demo", context.allocator)
+	demo_text, demo_text_error := strings.clone("/skill:demo", context.allocator)
 	demo_desc, demo_desc_error := strings.clone("demo skill", context.allocator)
 	testing.expect(t, demo_text_error == nil && demo_desc_error == nil)
 	append(&state.skills, Command_Info{text = demo_text, description = demo_desc})
@@ -109,28 +109,37 @@ test_command_complete :: proc(t: ^testing.T) {
 
 	command_complete(&state, "/", 1, &out)
 	testing.expect_value(t, len(out), len(INTERACTIVE_COMMANDS) + 1)
-	testing.expect_value(t, out[len(INTERACTIVE_COMMANDS)].text, "skill:demo")
+	testing.expect_value(t, out[len(INTERACTIVE_COMMANDS)].text, "/skill:demo")
 
 	reset_completions(&out)
 	command_complete(&state, "/s", 2, &out)
-	testing.expect_value(t, len(out), 2)
+	testing.expect_value(t, len(out), 4)
 	testing.expect_value(t, out[0].text, "/status")
 	testing.expect_value(t, out[1].text, "/skills")
+	testing.expect_value(t, out[2].text, "/skill:demo")
+	testing.expect_value(t, out[3].text, "/transcript")
 
+	// / 开头也模糊匹配 skill:名称。
 	reset_completions(&out)
 	command_complete(&state, "/de", 3, &out)
+	testing.expect_value(t, len(out), 1)
+	testing.expect_value(t, out[0].text, "/skill:demo")
+
+	// 不带 / 的输入不补全。
+	reset_completions(&out)
+	command_complete(&state, "sk", 2, &out)
 	testing.expect_value(t, len(out), 0)
 
 	reset_completions(&out)
-	command_complete(&state, "sk", 2, &out)
-	testing.expect_value(t, len(out), 1)
-	testing.expect_value(t, out[0].text, "skill:demo")
-	testing.expect_value(t, out[0].description, "demo skill")
-
-	reset_completions(&out)
 	command_complete(&state, "skill:de", 8, &out)
+	testing.expect_value(t, len(out), 0)
+
+	// / 开头模糊匹配：不连续、跳字符也能命中。
+	reset_completions(&out)
+	command_complete(&state, "/sk:do", 6, &out)
 	testing.expect_value(t, len(out), 1)
-	testing.expect_value(t, out[0].text, "skill:demo")
+	testing.expect_value(t, out[0].text, "/skill:demo")
+	testing.expect_value(t, out[0].description, "demo skill")
 
 	reset_completions(&out)
 	command_complete(&state, "/help arg", 9, &out)
@@ -229,12 +238,12 @@ completion_term_leave_raw :: proc(ctx: rawptr) -> bool {
 	return true
 }
 
-// 目标：在真实的 lineedit 编辑循环里，skill:xxx 补全能把整段 token 换成候选。
+// 目标：在真实的 lineedit 编辑循环里，/skill:xxx 补全能把整段 token 换成候选。
 @(test)
 test_skill_completion_with_lineedit :: proc(t: ^testing.T) {
 	state := Completer_State{}
 	defer completer_state_destroy(&state)
-	demo_text, demo_text_error := strings.clone("skill:demo", context.allocator)
+	demo_text, demo_text_error := strings.clone("/skill:demo", context.allocator)
 	demo_desc, demo_desc_error := strings.clone("demo skill", context.allocator)
 	testing.expect(t, demo_text_error == nil && demo_desc_error == nil)
 	append(&state.skills, Command_Info{text = demo_text, description = demo_desc})
@@ -249,14 +258,14 @@ test_skill_completion_with_lineedit :: proc(t: ^testing.T) {
 	le.config.completer = lineedit.Completer{ctx = &state, complete = command_complete}
 	testing.expect(t, lineedit.line_editor_begin(&le, "> "))
 
-	data := "skill:\t"
+	data := "/sk:do\t"
 	_, status := lineedit.line_editor_feed(&le, transmute([]u8)data)
 	testing.expect_value(t, status, lineedit.Feed_Status.Continue)
 
 	enter := "\r"
 	line, submit_status := lineedit.line_editor_feed(&le, transmute([]u8)enter)
 	testing.expect_value(t, submit_status, lineedit.Feed_Status.Submitted)
-	testing.expect_value(t, line, "skill:demo")
+	testing.expect_value(t, line, "/skill:demo")
 	delete(line)
 }
 
@@ -266,7 +275,7 @@ test_skill_completion_menu_with_lineedit :: proc(t: ^testing.T) {
 	state := Completer_State{}
 	defer completer_state_destroy(&state)
 	for name in ([?]string{"demo", "demo2"}) {
-		text, text_error := strings.concatenate({"skill:", name}, context.allocator)
+		text, text_error := strings.concatenate({"/skill:", name}, context.allocator)
 		desc, desc_error := strings.clone("demo skill", context.allocator)
 		testing.expect(t, text_error == nil && desc_error == nil)
 		append(&state.skills, Command_Info{text = text, description = desc})
@@ -282,7 +291,7 @@ test_skill_completion_menu_with_lineedit :: proc(t: ^testing.T) {
 	le.config.completer = lineedit.Completer{ctx = &state, complete = command_complete}
 	testing.expect(t, lineedit.line_editor_begin(&le, "> "))
 
-	data := "skill:\t"
+	data := "/skill:\t"
 	_, status := lineedit.line_editor_feed(&le, transmute([]u8)data)
 	testing.expect_value(t, status, lineedit.Feed_Status.Continue)
 
@@ -293,16 +302,47 @@ test_skill_completion_menu_with_lineedit :: proc(t: ^testing.T) {
 	enter := "\r"
 	line, submit_status := lineedit.line_editor_feed(&le, transmute([]u8)enter)
 	testing.expect_value(t, submit_status, lineedit.Feed_Status.Submitted)
-	testing.expect_value(t, line, "skill:demo")
+	testing.expect_value(t, line, "/skill:demo")
 	delete(line)
 }
 
-// 目标：/ 的 Tab 菜单同时列出内置命令和 skill:名称，连续 Tab 可以选中 skill 项。
+// 目标：/ 开头的模糊输入能直接补全 /skill:名称。
+@(test)
+test_slash_fuzzy_completes_skill :: proc(t: ^testing.T) {
+	state := Completer_State{}
+	defer completer_state_destroy(&state)
+	demo_text, demo_text_error := strings.clone("/skill:demo", context.allocator)
+	demo_desc, demo_desc_error := strings.clone("demo skill", context.allocator)
+	testing.expect(t, demo_text_error == nil && demo_desc_error == nil)
+	append(&state.skills, Command_Info{text = demo_text, description = demo_desc})
+
+	term := Completion_Term{}
+	le: lineedit.Line_Editor
+	testing.expect(t, lineedit.line_editor_init_transport(&le, completion_term_transport(&term)))
+	defer {
+		lineedit.line_editor_destroy(&le)
+		delete(term.written)
+	}
+	le.config.completer = lineedit.Completer{ctx = &state, complete = command_complete}
+	testing.expect(t, lineedit.line_editor_begin(&le, "> "))
+
+	data := "/de\t"
+	_, status := lineedit.line_editor_feed(&le, transmute([]u8)data)
+	testing.expect_value(t, status, lineedit.Feed_Status.Continue)
+
+	enter := "\r"
+	line, submit_status := lineedit.line_editor_feed(&le, transmute([]u8)enter)
+	testing.expect_value(t, submit_status, lineedit.Feed_Status.Submitted)
+	testing.expect_value(t, line, "/skill:demo")
+	delete(line)
+}
+
+// 目标：/ 的 Tab 菜单同时列出内置命令和 /skill:名称，连续 Tab 可以选中 skill 项。
 @(test)
 test_slash_menu_selects_skill_with_lineedit :: proc(t: ^testing.T) {
 	state := Completer_State{}
 	defer completer_state_destroy(&state)
-	demo_text, demo_text_error := strings.clone("skill:demo", context.allocator)
+	demo_text, demo_text_error := strings.clone("/skill:demo", context.allocator)
 	demo_desc, demo_desc_error := strings.clone("demo skill", context.allocator)
 	testing.expect(t, demo_text_error == nil && demo_desc_error == nil)
 	append(&state.skills, Command_Info{text = demo_text, description = demo_desc})
@@ -330,6 +370,6 @@ test_slash_menu_selects_skill_with_lineedit :: proc(t: ^testing.T) {
 	enter := "\r"
 	line, submit_status := lineedit.line_editor_feed(&le, transmute([]u8)enter)
 	testing.expect_value(t, submit_status, lineedit.Feed_Status.Submitted)
-	testing.expect_value(t, line, "skill:demo")
+	testing.expect_value(t, line, "/skill:demo")
 	delete(line)
 }
