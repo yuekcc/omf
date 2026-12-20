@@ -6,7 +6,7 @@ package omf
 
 import "base:intrinsics"
 import "base:runtime"
-import c "core:c/libc"
+import "core:c"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"

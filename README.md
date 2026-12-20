@@ -184,7 +184,7 @@ ACP 侧的行为：
 - Ctrl-C：宿主（`omf-tui`）用 C 库的 `signal` 或 Windows 的 `SetConsoleCtrlHandler` 调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。在提示符处按 Ctrl-C 只清除当前这一行。在 Windows 交互模式下没有控制台时，程序先调用 `AttachConsole` 附加到父进程的控制台。这一步失败时，程序调用 `AllocConsole` 新建控制台，并恢复原来的标准句柄。
 - 终止进程：超时或中断时，`os.process_kill` 只终止 shell 本身。要运行长时间任务时，请自行用 nohup 在后台启动它。请把输出写到日志文件。
 - 崩溃诊断：断言失败或越界访问时，宿主设置的断言处理程序往 `.state/last_error.txt` 写一行诊断。随后程序按默认方式崩溃。
-- 时间：会话 id 和日志时间用 C 库的 `localtime`/`strftime`（本地时区），`meta.json` 的 `t0` 是 Unix 秒。
+- 时间：会话 id 和日志时间按本地时区格式化。Windows 上用 `FileTimeToSystemTime` 和 `SystemTimeToTzSpecificLocalTime`，POSIX 上用 `localtime_r`；格式串只支持 `%Y %m %d %H %M %S` 和 `%%`，由 `omf/util.odin` 的 `local_stamp` 拼出来。`meta.json` 的 `t0` 是 Unix 秒。
 - git 根：向上找 `.git`（worktree 的 `.git` 文件也算），不调用 `git rev-parse`。
 - transcript.json 的键序：Odin 的 map 不保序，写文件时按 key 排序。
 

@@ -4,7 +4,6 @@
 // 一律用默认分配器（堆）分配、不逐个释放。每个进程退出时由操作系统回收。
 package omf
 
-import "core:c/libc"
 import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:fmt"
@@ -20,26 +19,52 @@ now_unix :: proc "contextless" () -> f64 {
 	return f64(time.time_to_unix_nano(time.now())) / 1e9
 }
 
+// Local_Time 是本地时区的日期时间字段。
+@(private)
+Local_Time :: struct {
+	year:   int,
+	month:  int,
+	day:    int,
+	hour:   int,
+	minute: int,
+	second: int,
+}
+
 // local_stamp 按本地时区格式化时间。用平台上的线程安全接口，ACP 的工作线程也会调用它。
+// layout 只认 %Y %m %d %H %M %S 和 %%，其余字符原样输出。
 @(private)
 local_stamp :: proc(layout: string, at_unix: f64) -> string {
-	seconds := libc.time_t(i64(at_unix))
-	broken_down: libc.tm
-	if !local_time(&seconds, &broken_down) {
+	local, ok := local_time(at_unix)
+	if !ok {
 		return ""
 	}
-	buf: [64]u8
-	layout_c := strings.clone_to_cstring(layout, context.temp_allocator)
-	written := libc.strftime(
-		cast([^]libc.char)&buf[0],
-		libc.size_t(len(buf)),
-		layout_c,
-		&broken_down,
-	)
-	if written == 0 {
-		return ""
+	builder := strings.builder_make()
+	for i := 0; i < len(layout); i += 1 {
+		if layout[i] != '%' || i + 1 >= len(layout) {
+			strings.write_byte(&builder, layout[i])
+			continue
+		}
+		i += 1
+		switch layout[i] {
+		case 'Y':
+			fmt.sbprintf(&builder, "{:04d}", local.year)
+		case 'm':
+			fmt.sbprintf(&builder, "{:02d}", local.month)
+		case 'd':
+			fmt.sbprintf(&builder, "{:02d}", local.day)
+		case 'H':
+			fmt.sbprintf(&builder, "{:02d}", local.hour)
+		case 'M':
+			fmt.sbprintf(&builder, "{:02d}", local.minute)
+		case 'S':
+			fmt.sbprintf(&builder, "{:02d}", local.second)
+		case '%':
+			strings.write_byte(&builder, '%')
+		case:
+			strings.write_byte(&builder, layout[i])
+		}
 	}
-	return strings.clone(string(buf[:int(written)]))
+	return strings.to_string(builder)
 }
 
 // format_commas 给整数加千位分隔符：1234567 -> "1,234,567"。
