@@ -373,15 +373,7 @@ line_editor_start_completion :: proc(le: ^Line_Editor, backward: bool) -> bool {
 		return true
 	}
 
-	token := string(le.editor.buffer[le.completion.token_start:le.editor.cursor])
-	prefix := le.completion.items[0].text
-	for i in 1 ..< n {
-		prefix = common_prefix(prefix, le.completion.items[i].text)
-	}
-	if len(prefix) > len(token) && strings.has_prefix(prefix, token) {
-		editor_remove_range(&le.editor, le.completion.token_start, le.editor.cursor)
-		editor_insert_text(&le.editor, prefix)
-	}
+	_ = editor_apply_completions(&le.editor, le.completion.items[:])
 
 	le.completion.active = true
 	le.completion.selected = -1
@@ -622,22 +614,24 @@ line_editor_write_string :: proc(le: ^Line_Editor, s: string) {
 }
 
 // 非 tty（管道/CI）不走 raw/渲染，直接按行读取。保留跨 read_line 的剩余字节。
+pipe_line_text :: proc(buf: []u8, end: int) -> (string, bool) {
+	stop := end
+	if stop > 0 && buf[stop - 1] == '\r' {
+		stop -= 1
+	}
+	text, err := strings.clone_from_bytes(buf[:stop], context.allocator)
+	return text, err == nil
+}
+
 read_pipe_line :: proc(le: ^Line_Editor) -> (line: string, status: Read_Status) {
 	for {
-		for i in 0 ..< len(le.pipe_buf) {
-			if le.pipe_buf[i] != '\n' {
-				continue
-			}
-			end := i
-			if end > 0 && le.pipe_buf[end - 1] == '\r' {
-				end -= 1
-			}
-			text, err := strings.clone_from_bytes(le.pipe_buf[:end], context.allocator)
-			if err != nil {
+		if newline := strings.index_byte(transmute(string)le.pipe_buf[:], '\n'); newline >= 0 {
+			text, ok := pipe_line_text(le.pipe_buf[:], newline)
+			if !ok {
 				return "", .Error
 			}
-			remaining := len(le.pipe_buf) - (i + 1)
-			copy(le.pipe_buf[:], le.pipe_buf[i + 1:])
+			remaining := len(le.pipe_buf) - (newline + 1)
+			copy(le.pipe_buf[:], le.pipe_buf[newline + 1:])
 			resize(&le.pipe_buf, remaining)
 			return text, .Ok
 		}
@@ -657,12 +651,8 @@ read_pipe_line :: proc(le: ^Line_Editor) -> (line: string, status: Read_Status) 
 			if len(le.pipe_buf) == 0 {
 				return "", .Eof
 			}
-			end := len(le.pipe_buf)
-			if end > 0 && le.pipe_buf[end - 1] == '\r' {
-				end -= 1
-			}
-			text, err := strings.clone_from_bytes(le.pipe_buf[:end], context.allocator)
-			if err != nil {
+			text, ok := pipe_line_text(le.pipe_buf[:], len(le.pipe_buf))
+			if !ok {
 				return "", .Error
 			}
 			clear(&le.pipe_buf)

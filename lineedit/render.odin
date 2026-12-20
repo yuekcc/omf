@@ -239,16 +239,13 @@ render_write_text :: proc(out: ^[dynamic]u8, text: string) {
 		if !ok || len(piece) == 0 {
 			break
 		}
+		w := cell_width(piece, g.width, col)
 		if piece == "\t" {
-			n := TAB_WIDTH - (col % TAB_WIDTH)
-			render_write_spaces(out, n)
-			col += n
-			continue
+			render_write_spaces(out, w)
+		} else {
+			render_append_string(out, piece)
 		}
-		render_append_string(out, piece)
-		if g.width > 0 {
-			col += g.width
-		}
+		col += w
 	}
 }
 
@@ -261,13 +258,7 @@ render_write_text_limited :: proc(out: ^[dynamic]u8, text: string, max_cols: int
 		if !ok || len(piece) == 0 {
 			break
 		}
-		w := g.width
-		if w < 0 {
-			w = 0
-		}
-		if piece == "\t" {
-			w = TAB_WIDTH - (col % TAB_WIDTH)
-		}
+		w := cell_width(piece, g.width, col)
 		if col + w > max_cols {
 			break
 		}
@@ -281,9 +272,7 @@ render_write_text_limited :: proc(out: ^[dynamic]u8, text: string, max_cols: int
 }
 
 render_append_string :: proc(out: ^[dynamic]u8, s: string) {
-	for i in 0 ..< len(s) {
-		append(out, s[i])
-	}
+	append(out, ..transmute([]u8)s)
 }
 
 render_append_csi :: proc(out: ^[dynamic]u8, final: u8, n: int) {

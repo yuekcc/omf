@@ -130,14 +130,7 @@ history_load :: proc(h: ^History, path: string) -> bool {
 		if i > start {
 			entry := data[start:i]
 			decoded: [dynamic]u8
-			has_cr := false
-			for b in entry {
-				if b == '\r' {
-					has_cr = true
-					break
-				}
-			}
-			if has_cr {
+			if strings.index_byte(transmute(string)entry, '\r') >= 0 {
 				decoded = make([dynamic]u8, 0, len(entry))
 				for b in entry {
 					if b == '\r' {

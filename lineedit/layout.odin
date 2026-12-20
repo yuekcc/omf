@@ -4,6 +4,16 @@ import "core:unicode/utf8"
 
 TAB_WIDTH :: 8
 
+cell_width :: proc(piece: string, width: int, col: int) -> int {
+	if piece == "\t" {
+		return TAB_WIDTH - (col % TAB_WIDTH)
+	}
+	if width < 0 {
+		return 0
+	}
+	return width
+}
+
 Row :: struct {
 	start: int,
 	len_bytes: int,
@@ -49,13 +59,7 @@ layout :: proc(buf: []u8, cursor, cols, prefix_width: int, allocator := context.
 			continue
 		}
 
-		w := g.width
-		if w < 0 {
-			w = 0
-		}
-		if text == "\t" {
-			w = TAB_WIDTH - (col % TAB_WIDTH)
-		}
+		w := cell_width(text, g.width, col)
 
 		if col > 0 && col + w > content_cols {
 			append(&l.rows, Row{start = row_start, len_bytes = g.byte_index - row_start})
@@ -96,14 +100,7 @@ layout :: proc(buf: []u8, cursor, cols, prefix_width: int, allocator := context.
 			if !ok {
 				break
 			}
-			w := g.width
-			if w < 0 {
-				w = 0
-			}
-			if text == "\t" {
-				w = TAB_WIDTH - (col % TAB_WIDTH)
-			}
-			col += w
+			col += cell_width(text, g.width, col)
 		}
 	}
 	l.cursor_col = prefix_width + col
@@ -158,11 +155,7 @@ display_width :: proc(s: string) -> int {
 		if !ok || len(text) == 0 {
 			break
 		}
-		if text == "\t" {
-			w += TAB_WIDTH - (w % TAB_WIDTH)
-		} else if g.width > 0 {
-			w += g.width
-		}
+		w += cell_width(text, g.width, w)
 		i += len(text)
 	}
 	return w

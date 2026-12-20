@@ -432,19 +432,9 @@ handle_csi :: proc(d: ^Decoder, events: ^[dynamic]Event) {
 	case 'D':
 		arrow(&p, events, .Left)
 	case 'H':
-		mods, ok := csi_mods(&p)
-		if ok {
-			emit_key(events, .Home, 0, mods)
-		} else {
-			emit_key(events, .Ignore)
-		}
+		arrow(&p, events, .Home)
 	case 'F':
-		mods, ok := csi_mods(&p)
-		if ok {
-			emit_key(events, .End, 0, mods)
-		} else {
-			emit_key(events, .Ignore)
-		}
+		arrow(&p, events, .End)
 	case 'Z':
 		// backtab。legacy 下这是 Shift+Tab 的标准编码。
 		emit_key(events, .Tab, 0, {.Shift})
@@ -461,20 +451,27 @@ handle_csi :: proc(d: ^Decoder, events: ^[dynamic]Event) {
 	}
 }
 
+csi_param_mods :: proc(p: ^Csi_Params, events: ^[dynamic]Event) -> (mods: Key_Mods, ok: bool) {
+	if p.count < 2 {
+		return {}, true
+	}
+	decoded, decoded_ok := decode_modifier(p.nums[1])
+	if !decoded_ok {
+		emit_unsupported(events)
+		return {}, false
+	}
+	return decoded, true
+}
+
 handle_csi_u :: proc(p: ^Csi_Params, events: ^[dynamic]Event) {
 	if p.count == 0 {
 		emit_key(events, .Ignore)
 		return
 	}
 	code := p.nums[0]
-	mods: Key_Mods
-	if p.count >= 2 {
-		decoded, ok := decode_modifier(p.nums[1])
-		if !ok {
-			emit_unsupported(events)
-			return
-		}
-		mods = decoded
+	mods, mods_ok := csi_param_mods(p, events)
+	if !mods_ok {
+		return
 	}
 
 	if kitty_functional_key(code, mods, events) {
@@ -616,14 +613,9 @@ handle_csi_tilde :: proc(d: ^Decoder, p: ^Csi_Params, events: ^[dynamic]Event) {
 		return
 	}
 	code := p.nums[0]
-	mods: Key_Mods
-	if p.count >= 2 {
-		decoded, ok := decode_modifier(p.nums[1])
-		if !ok {
-			emit_unsupported(events)
-			return
-		}
-		mods = decoded
+	mods, mods_ok := csi_param_mods(p, events)
+	if !mods_ok {
+		return
 	}
 	switch code {
 	case 1, 7:

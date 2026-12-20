@@ -351,19 +351,13 @@ editor_offset_for_column :: proc(buf: []u8, row: Row, desired: int) -> (offset: 
 	i := row.start
 	end := row.start + row.len_bytes
 	c := 0
-	for i < end {
-		it := utf8.decode_grapheme_iterator_make(string(buf[i:end]))
+	it := utf8.decode_grapheme_iterator_make(string(buf[row.start:end]))
+	for {
 		text, g, ok := utf8.decode_grapheme_iterate(&it)
 		if !ok || len(text) == 0 {
 			break
 		}
-		w := g.width
-		if w < 0 {
-			w = 0
-		}
-		if text == "\t" {
-			w = TAB_WIDTH - (c % TAB_WIDTH)
-		}
+		w := cell_width(text, g.width, c)
 		if c + w > desired {
 			break
 		}
