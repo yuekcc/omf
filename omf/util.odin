@@ -82,7 +82,7 @@ format_commas :: proc(value: i64) -> string {
 	digit_count := len(digits) - start
 	comma_count := (digit_count - 1) / 3
 	if comma_count <= 0 {
-		return strings.clone(string(digits))
+		return digits
 	}
 	builder := strings.builder_make_len_cap(0, len(digits) + comma_count)
 	if negative {
@@ -156,18 +156,6 @@ write_text :: proc(path: string, text: string) -> bool {
 	return os.write_entire_file(path, transmute([]byte)text) == nil
 }
 
-// file_exists 报告有没有这个普通文件。
-@(private)
-file_exists :: proc(path: string) -> bool {
-	return os.is_file(path)
-}
-
-// dir_exists 报告有没有这个目录。
-@(private)
-dir_exists :: proc(path: string) -> bool {
-	return os.is_directory(path)
-}
-
 // make_dirs 建目录，已存在也算成功。
 @(private)
 make_dirs :: proc(path: string) -> bool {
@@ -223,12 +211,6 @@ is_blank :: proc(text: string) -> bool {
 	return len(strings.trim_space(text)) == 0
 }
 
-// equal_fold 比较两个路径名，Windows 上大小写不敏感。
-@(private)
-equal_fold :: proc(a, b: string) -> bool {
-	return strings.equal_fold(a, b)
-}
-
 // equal_path 比较两个已经规范化的路径，大小写规则跟随平台。
 @(private)
 equal_path :: proc(a, b: string) -> bool {
@@ -236,12 +218,6 @@ equal_path :: proc(a, b: string) -> bool {
 		return strings.equal_fold(a, b)
 	}
 	return a == b
-}
-
-// filepath_base 返回路径的最后一段。
-@(private)
-filepath_base :: proc(path: string) -> string {
-	return filepath.base(path)
 }
 
 // utf8_continuation 报告这个字节是不是 UTF-8 字符的续字节（10xxxxxx）。
@@ -361,7 +337,7 @@ zero_pad :: proc(value: int, width: int) -> string {
 	assert(width > 0 && width <= 24, "zero_pad 的宽度要在 1..24 之间")
 	digits := fmt.aprintf("{}", value)
 	if len(digits) >= width {
-		return strings.clone(string(digits))
+		return digits
 	}
 	builder := strings.builder_make_len_cap(0, width)
 	for _ in 0 ..< width - len(digits) {

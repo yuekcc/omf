@@ -14,6 +14,7 @@ import "core:fmt"
 import "core:math/rand"
 import "base:intrinsics"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:time"
@@ -116,11 +117,7 @@ config_apply_json :: proc(config: ^Config, object: json.Object) {
 // config_from_json 读会话的 config.json：缺的字段用默认值补上，多余字段忽略。
 @(private)
 config_from_json :: proc(object: json.Object, home: string) -> Config {
-	workdir := obj_string(object, "workdir", home)
-	if workdir == "" {
-		workdir = home
-	}
-	config := default_config(workdir, false)
+	config := default_config(home, false)
 	config_apply_json(&config, object)
 	return config
 }
@@ -137,12 +134,11 @@ global_config_path :: proc() -> string {
 @(private)
 new_session_config :: proc(global_path: string, workdir: string, interactive: bool) -> Config {
 	config := default_config(workdir, interactive)
-	if !file_exists(global_path) {
-		return config
-	}
 	value, read_ok := read_json_file(global_path)
 	if !read_ok {
-		warn(fmt.aprintf("[omf] cannot parse {}; the built-in defaults are used", global_path))
+		if os.is_file(global_path) {
+			warn(fmt.aprintf("[omf] cannot parse {}; the built-in defaults are used", global_path))
+		}
 		return config
 	}
 	object, is_object := object_of(value)
@@ -168,7 +164,7 @@ config_to_json :: proc(config: Config) -> json.Object {
 	if config.max_turns > 0 {
 		object["max_turns"] = json.Integer(config.max_turns)
 	} else {
-		object["max_turns"] = json_null()
+		object["max_turns"] = json.Null(nil)
 	}
 	object["request_timeout_s"] = json.Integer(config.request_timeout_s)
 	object["image_max_bytes"] = json.Integer(config.image_max_bytes)
@@ -206,19 +202,16 @@ session_home :: proc() -> string {
 	from_env := os.get_env(HOME_ENV, context.temp_allocator)
 	if from_env != "" {
 		path = absolute_path(strings.clone(from_env))
+	} else if home, ok := user_home(); ok {
+		path = join_path(home, HOME_DIR_NAME)
 	} else {
-		home, err := os.user_home_dir(context.temp_allocator)
-		if err != nil {
-			// 没有 home 目录时退回到当前目录，至少让程序还能跑起来。
-			warn("[omf] no home directory; sessions go to the working directory")
-			working, workdir_err := os.get_working_directory(context.temp_allocator)
-			if workdir_err != nil {
-				path = HOME_DIR_NAME
-			} else {
-				path = join_path(working, HOME_DIR_NAME)
-			}
+		// 没有 home 目录时退回到当前目录，至少让程序还能跑起来。
+		warn("[omf] no home directory; sessions go to the working directory")
+		working, workdir_err := os.get_working_directory(context.temp_allocator)
+		if workdir_err != nil {
+			path = HOME_DIR_NAME
 		} else {
-			path = join_path(home, HOME_DIR_NAME)
+			path = join_path(working, HOME_DIR_NAME)
 		}
 	}
 	ensure_private_home(path)
@@ -271,7 +264,8 @@ session_create :: proc(cwd: string, interactive: bool) -> (path: string, ok: boo
 		warn("[omf] cannot write prompt.md in", path)
 		return path, false
 	}
-	defaults := new_session_config(global_config_path(), absolute_path(cwd), interactive)
+	resolved_cwd := absolute_path(cwd)
+	defaults := new_session_config(global_config_path(), resolved_cwd, interactive)
 	config_path := join_path(path, "config.json")
 	if _, written := write_json_file(config_path, config_to_json(defaults)); !written {
 		warn("[omf] cannot write config.json in", path)
@@ -279,7 +273,7 @@ session_create :: proc(cwd: string, interactive: bool) -> (path: string, ok: boo
 	}
 	session_object := new_object(4)
 	session_object["id"] = json.String(id)
-	session_object["cwd"] = json.String(absolute_path(cwd))
+	session_object["cwd"] = json.String(resolved_cwd)
 	session_object["created"] = json.String(local_stamp("%Y-%m-%dT%H:%M:%S", now_unix()))
 	session_object["interactive"] = json.Boolean(interactive)
 	if _, written := write_json_file(join_path(path, "session.json"), session_object); !written {
@@ -350,7 +344,7 @@ Session_Info :: struct {
 @(private)
 session_info :: proc(path: string) -> Session_Info {
 	info := Session_Info {
-		id   = filepath_base(path),
+		id   = filepath.base(path),
 		path = path,
 	}
 	if value, ok := read_json_file(join_path(path, "session.json")); ok {
@@ -375,7 +369,7 @@ session_list :: proc() -> []Session_Info {
 // session_list_in 列出 root 下的全部会话，新的在前。
 @(private)
 session_list_in :: proc(root: string) -> []Session_Info {
-	if !dir_exists(root) {
+	if !os.is_directory(root) {
 		return nil
 	}
 	entries, err := os.read_directory_by_path(root, -1, context.allocator)

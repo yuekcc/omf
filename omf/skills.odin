@@ -202,7 +202,7 @@ skills_list :: proc(cwd: string) -> []Skill {
 	found := make(map[string]Skill, 8)
 	order := make([dynamic]string, 0, 8)
 	for root in skill_dirs(cwd) {
-		if !dir_exists(root) {
+		if !os.is_directory(root) {
 			continue
 		}
 		entries, read_error := os.read_directory_by_path(root, -1, context.allocator)
@@ -247,7 +247,7 @@ project_files :: proc(cwd: string) -> []string {
 	resolved := absolute_path(cwd)
 	root := resolved
 	if git_root_value, ok := git_root(cwd); ok {
-		root = absolute_path(git_root_value)
+		root = git_root_value
 	}
 	// 先收集 cwd 到 root 之间的目录（含 root），再从外往里走。
 	dirs := make([dynamic]string, 0, 4)
@@ -264,7 +264,7 @@ project_files :: proc(cwd: string) -> []string {
 	found := make([dynamic]string, 0, 4)
 	for index := len(dirs) - 1; index >= 0; index -= 1 {
 		candidate := join_path(dirs[index], "AGENTS.md")
-		if file_exists(candidate) {
+		if os.is_file(candidate) {
 			append(&found, candidate)
 		}
 	}
@@ -339,16 +339,6 @@ global_memory_path :: proc() -> string {
 	return join_path(home, ".agents", "AGENTS.md")
 }
 
-// global_memory 读全局 AGENTS.md；文件不存在或没有 home 目录时返回 false。
-@(private)
-global_memory :: proc() -> (string, bool) {
-	path := global_memory_path()
-	if path == "" || !file_exists(path) {
-		return "", false
-	}
-	return read_text(path)
-}
-
 // prompt_sections 是拼在 system prompt 末尾的各节，顺序如下：
 // 环境、可用技能、全局记忆、项目记忆。没有内容的节不出现。load_context 为 false 时不拼记忆。
 @(private)
@@ -361,16 +351,17 @@ prompt_sections :: proc(cwd: string, load_context: bool) -> []string {
 	if !load_context {
 		return sections[:]
 	}
-	if text, ok := global_memory(); ok {
-		path := global_memory_path()
-		append(
-			&sections,
-			fmt.aprintf(
-				"## Global memory (AGENTS.md)\n\n<append_context path=\"{}\">\n{}\n</append_context>\n",
-				escape_xml(display_path(path)),
-				text,
-			),
-		)
+	if path := global_memory_path(); path != "" {
+		if text, ok := read_text(path); ok {
+			append(
+				&sections,
+				fmt.aprintf(
+					"## Global memory (AGENTS.md)\n\n<append_context path=\"{}\">\n{}\n</append_context>\n",
+					escape_xml(display_path(path)),
+					text,
+				),
+			)
+		}
 	}
 	for path in project_files(cwd) {
 		if text, ok := read_text(path); ok {

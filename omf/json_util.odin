@@ -4,11 +4,6 @@ package omf
 
 import "core:encoding/json"
 
-@(private)
-json_null :: proc() -> json.Value {
-	return json.Null(nil)
-}
-
 // json_compact 编成单行 JSON，用于 HTTP 请求体和 journal。
 @(private)
 json_compact :: proc(value: any) -> []byte {
@@ -134,7 +129,7 @@ obj_value :: proc(object: json.Object, key: string) -> json.Value {
 	if value, ok := obj_get(object, key); ok {
 		return value
 	}
-	return json_null()
+	return json.Null(nil)
 }
 
 // obj_string 取字符串字段，缺省或类型不对时用默认值。

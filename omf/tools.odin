@@ -1,8 +1,7 @@
 // 工具集：一个 bash 调用，在会话的 workdir 里跑一条命令。
 //
 // 输出直接写进 log/outputs/t{轮次}_c{序号}.txt，transcript 里只放大头和大尾；
-// 命令超时会被杀掉。杀的是 shell 本身（os 的 process_kill），子进程可能残留；
-// 子进程可能残留。
+// 命令超时会被杀掉。杀的是 shell 本身（os 的 process_kill），子进程可能残留。
 package omf
 
 import "core:encoding/json"
@@ -52,16 +51,6 @@ tools_array :: proc() -> json.Array {
 // REQUIRED_ARGS_BASH 是 bash 必须带的参数。
 @(private)
 REQUIRED_ARGS_BASH := [?]string{"command"}
-
-// required_arguments 返回一个工具必须带的参数。
-@(private)
-required_arguments :: proc(name: string) -> []string {
-	if name == "bash" {
-		return REQUIRED_ARGS_BASH[:]
-	}
-	return nil
-}
-
 // invalid_arguments 说明这次调用为什么不能照原样执行；参数没问题时返回 false。
 @(private)
 invalid_arguments :: proc(name: string, args: json.Value) -> (reason: string, invalid: bool) {
@@ -70,14 +59,16 @@ invalid_arguments :: proc(name: string, args: json.Value) -> (reason: string, in
 		return fmt.aprintf("{}: arguments must be a JSON object; nothing was run", name), true
 	}
 	missing := make([dynamic]string, 0, 2)
-	for key in required_arguments(name) {
-		value, present := obj_get(object, key)
-		if !present {
-			append(&missing, key)
-			continue
-		}
-		if _, is_text := string_of(value); !is_text {
-			append(&missing, key)
+	if name == "bash" {
+		for key in REQUIRED_ARGS_BASH {
+			value, present := obj_get(object, key)
+			if !present {
+				append(&missing, key)
+				continue
+			}
+			if _, is_text := string_of(value); !is_text {
+				append(&missing, key)
+			}
 		}
 	}
 	if len(missing) > 0 {
@@ -155,7 +146,7 @@ WINDOWS_GIT_BASH :: `C:\Program Files\Git\bin\bash.exe`
 shell_candidates :: proc() -> []string {
 	shells := make([dynamic]string, 0, 3)
 	when ODIN_OS == .Windows {
-		if file_exists(WINDOWS_GIT_BASH) {
+		if os.is_file(WINDOWS_GIT_BASH) {
 			append(&shells, WINDOWS_GIT_BASH)
 		}
 	}
@@ -261,7 +252,8 @@ run_bash :: proc(
 	}
 
 	// 文件头就是 transcript 里会被去掉的那一行；先写下来，读的时候按长度切掉。
-	os.write_string(output_file, strings.concatenate({"$ ", command, "\n"}))
+	prefix := strings.concatenate({"$ ", command, "\n"})
+	os.write_string(output_file, prefix)
 	stopwatch: time.Stopwatch
 	time.stopwatch_start(&stopwatch)
 	process: os.Process
@@ -281,9 +273,8 @@ run_bash :: proc(
 
 	state: os.Process_State
 	killed := false
-	running := true
 	poll := 100 * time.Millisecond
-	for running {
+	for {
 		if agent_interrupt_pending(agent) {
 			kill_process(process)
 			state = reap_process(process)
@@ -313,7 +304,6 @@ run_bash :: proc(
 	close_file(output_file)
 
 	text := read_tool_output(output_file_path)
-	prefix := strings.concatenate({"$ ", command, "\n"})
 	if strings.has_prefix(text, prefix) {
 		text = text[len(prefix):]
 	}

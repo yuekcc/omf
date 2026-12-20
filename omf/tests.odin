@@ -131,7 +131,7 @@ test_config_roundtrip :: proc(t: ^testing.T) {
 	config := default_config("/tmp/work", false)
 	testing.expect_value(t, config.max_turns, 50)
 	object := config_to_json(config)
-	object["max_turns"] = json_null()
+	object["max_turns"] = json.Null(nil)
 	back := config_from_json(object, "/tmp/home")
 	testing.expect_value(t, back.max_turns, 0)
 	testing.expect_value(t, back.workdir, "/tmp/work")

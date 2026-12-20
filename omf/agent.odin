@@ -24,6 +24,8 @@ NOTE_RESUME_REPAIRED :: "[harness] a tool call had no result because the process
 NO_RESULT :: "[harness] this tool call has no result: the agent process stopped before it returned"
 @(private)
 INTERRUPTED_RESULT :: "[interrupted by the user before this finished]"
+@(private)
+TRANSCRIPT_SHAPE_ERROR :: `expected {"items": [ {...}, ... ]}`
 
 // 状态字符串：写进 meta.json 和 result.md。
 STATUS_RUNNING :: "running"
@@ -215,19 +217,14 @@ transcript_path :: proc(agent: ^Agent) -> string {
 load_config :: proc(agent: ^Agent) {
 	path := join_path(agent.home, "config.json")
 	value, read_ok := read_json_file(path)
-	if !read_ok {
-		if file_exists(path) {
+	object, is_object := object_of(value)
+	if !read_ok || !is_object {
+		if read_ok || os.is_file(path) {
 			append(
 				&agent.notes,
 				"[harness] config.json must be a JSON object; the defaults are used.",
 			)
 		}
-		agent.cfg = default_config(agent.home, agent.interactive)
-		return
-	}
-	object, is_object := object_of(value)
-	if !is_object {
-		append(&agent.notes, "[harness] config.json must be a JSON object; the defaults are used.")
 		agent.cfg = default_config(agent.home, agent.interactive)
 		return
 	}
@@ -238,7 +235,7 @@ load_config :: proc(agent: ^Agent) {
 @(private)
 load_prompt :: proc(agent: ^Agent) {
 	path := join_path(agent.home, "prompt.md")
-	if !file_exists(path) {
+	if !os.is_file(path) {
 		if !write_text(path, PROMPT_TEMPLATE) {
 			warn("[omf] cannot write prompt.md in", agent.home)
 		}
@@ -298,10 +295,7 @@ load_transcript_if_edited :: proc(agent: ^Agent) {
 	if digest == agent.transcript_sha {
 		return
 	}
-	tail := make([dynamic]json.Value, 0, 4)
-	for index := agent.saved_len; index < len(agent.items); index += 1 {
-		append(&tail, agent.items[index])
-	}
+	tail := agent.items[agent.saved_len:]
 	loaded, items, load_error := parse_transcript(data)
 	if !loaded {
 		agent.transcript_sha = digest
@@ -317,9 +311,7 @@ load_transcript_if_edited :: proc(agent: ^Agent) {
 	before := agent.saved_len
 	rebuilt := make([dynamic]json.Value, 0, len(items) + len(tail))
 	append(&rebuilt, ..items)
-	for item in tail {
-		append(&rebuilt, item)
-	}
+	append(&rebuilt, ..tail)
 	agent.items = rebuilt
 	agent.transcript_sha = digest
 	agent.saved_len = len(items)
@@ -359,17 +351,17 @@ parse_transcript :: proc(data: []byte) -> (ok: bool, items: []json.Value, reason
 	if object, is_object := object_of(value); is_object {
 		found, has_items := obj_array(object, "items")
 		if !has_items {
-			return false, nil, `expected {"items": [ {...}, ... ]}`
+			return false, nil, TRANSCRIPT_SHAPE_ERROR
 		}
 		array = found
 	} else if direct, is_array := array_of(value); is_array {
 		array = direct
 	} else {
-		return false, nil, `expected {"items": [ {...}, ... ]}`
+		return false, nil, TRANSCRIPT_SHAPE_ERROR
 	}
 	for item in array {
 		if _, is_object := object_of(item); !is_object {
-			return false, nil, `expected {"items": [ {...}, ... ]}`
+			return false, nil, TRANSCRIPT_SHAPE_ERROR
 		}
 	}
 	return true, array[:], ""
@@ -589,8 +581,9 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			// 思考摘要无论后面有没有工具调用都发出去，宿主要不要显示自己决定。
 			agent_observe(agent, Agent_Event{kind = .Thought, text = digest.thought, turn = agent.meta.turn})
 		}
+		response, has_response := object_of(resp)
 		response_status := ""
-		if response, is_object := object_of(resp); is_object {
+		if has_response {
 			response_status = obj_string(response, "status", "")
 		}
 		incomplete := response_status == "incomplete"
@@ -612,7 +605,7 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 		}
 		if incomplete {
 			details := "null"
-			if response, is_object := object_of(resp); is_object {
+			if has_response {
 				if encoded := json_compact(obj_value(response, "incomplete_details")); encoded != nil {
 					details = string(encoded)
 				}
@@ -653,8 +646,9 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			}
 		}
 		load_transcript_if_edited(agent) // 本轮内通过 bash 改过的 transcript 也要采纳
+		line := status_line(agent)
 		if agent.cfg.status_line {
-			append(&agent.notes, status_line(agent))
+			append(&agent.notes, line)
 		}
 		save_transcript(agent, true)
 		save_meta(agent)
@@ -662,7 +656,7 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			agent,
 			fmt.aprintf(
 				"{} | {} tool calls | {} items",
-				status_line(agent),
+				line,
 				len(digest.calls),
 				len(agent.items),
 			),
@@ -741,16 +735,14 @@ ask :: proc(agent: ^Agent, text: string) {
 	for problem in problems {
 		notify(agent, fmt.aprintf("[harness] {}", problem))
 	}
-	if len(found) > 0 {
-		paths := make([]string, len(found))
-		for image, index in found {
-			paths[index] = image.path
-		}
-		notify(agent, fmt.aprintf("[harness] attached {}", strings.join(paths, ", ")))
-	}
+	paths := make([]string, len(found))
 	parts := make([]json.Value, len(found))
 	for image, index in found {
+		paths[index] = image.path
 		parts[index] = image.part
+	}
+	if len(found) > 0 {
+		notify(agent, fmt.aprintf("[harness] attached {}", strings.join(paths, ", ")))
 	}
 	append(&agent.items, provider_user(text, parts))
 
@@ -831,7 +823,7 @@ agent_home :: proc(agent: ^Agent) -> string {
 
 @(private)
 meta_to_json :: proc(meta: Meta) -> json.Object {
-	object := new_object(17)
+	object := new_object(16)
 	object["turn"] = json.Integer(meta.turn)
 	object["t0"] = json.Float(meta.t0_unix)
 	object["status"] = json.String(meta.status)

@@ -50,11 +50,7 @@ provider_user :: proc(text: string, images: []json.Value) -> json.Value {
 	for image in images {
 		append(&content, image)
 	}
-	message := new_object(3)
-	message["type"] = json.String("message")
-	message["role"] = json.String("user")
-	message["content"] = array_value(content)
-	return object_value(message)
+	return provider_message("user", content)
 }
 
 // provider_note 建一条 developer 消息，用来告诉模型框架层面的事（状态行、被改过的 transcript）。
@@ -62,9 +58,14 @@ provider_user :: proc(text: string, images: []json.Value) -> json.Value {
 provider_note :: proc(text: string) -> json.Value {
 	content := new_array(1)
 	append(&content, object_value(new_object_with_text("input_text", text)))
+	return provider_message("developer", content)
+}
+
+@(private)
+provider_message :: proc(role: string, content: [dynamic]json.Value) -> json.Value {
 	message := new_object(3)
 	message["type"] = json.String("message")
-	message["role"] = json.String("developer")
+	message["role"] = json.String(role)
 	message["content"] = array_value(content)
 	return object_value(message)
 }
@@ -94,9 +95,9 @@ new_object_with_text :: proc(kind, text: string) -> json.Object {
 provider_sendable :: proc(items: []json.Value) -> [dynamic]json.Value {
 	out := make([dynamic]json.Value, 0, len(items))
 	for item in items {
-		kind := item_type(item)
-		if kind == "message" || kind == "function_call" {
-			if object, ok := object_of(item); ok {
+		if object, ok := object_of(item); ok {
+			kind := obj_string(object, "type")
+			if kind == "message" || kind == "function_call" {
 				append(&out, object_value(without_key(object, "id")))
 				continue
 			}
@@ -244,12 +245,9 @@ parse_response :: proc(http_code: int, raw_bytes: string) -> (json.Value, Api_Er
 	if !is_object {
 		return nil, Api_Error{200, "the reply was not a JSON object"}, false
 	}
-	if error_value, has_error := obj_get(object, "error"); has_error {
-		_, is_null := error_value.(json.Null)
-		if !is_null {
-			encoded := json_compact(error_value)
-			return nil, Api_Error{200, string(encoded)}, false
-		}
+	if !obj_is_null(object, "error") {
+		encoded := json_compact(obj_value(object, "error"))
+		return nil, Api_Error{200, string(encoded)}, false
 	}
 	return parsed, Api_Error{}, true
 }
@@ -380,10 +378,10 @@ provider_reasoning_text :: proc(builder: ^strings.Builder, item: json.Object) {
 answered_call_ids :: proc(items: []json.Value) -> map[string]bool {
 	answered := make(map[string]bool, 8)
 	for item in items {
-		if item_type(item) != "function_call_output" {
-			continue
-		}
 		if object, ok := object_of(item); ok {
+			if obj_string(object, "type") != "function_call_output" {
+				continue
+			}
 			answered[obj_string(object, "call_id", "")] = true
 		}
 	}
@@ -396,11 +394,8 @@ provider_open_calls :: proc(items: []json.Value) -> [dynamic]string {
 	answered := answered_call_ids(items)
 	open := make([dynamic]string, 0, 2)
 	for item in items {
-		if item_type(item) != "function_call" {
-			continue
-		}
 		object, ok := object_of(item)
-		if !ok {
+		if !ok || obj_string(object, "type") != "function_call" {
 			continue
 		}
 		call_id := obj_string(object, "call_id", "")

@@ -8,6 +8,7 @@ package omf
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
@@ -59,33 +60,28 @@ is_space_char :: proc(ch: u8) -> bool {
 	return false
 }
 
+@(private)
+match_bytes_at :: proc(text: string, index: int, pattern: []u8) -> bool {
+	if index + len(pattern) > len(text) {
+		return false
+	}
+	for byte_value, i in pattern {
+		if text[index + i] != byte_value {
+			return false
+		}
+	}
+	return true
+}
+
 // narrow_space_length 报告这个位置是不是窄空格，返回字节数，不是就返回 0。
 // 它们不是 shell 会切分的那种空格，所以算在路径里。
 @(private)
 narrow_space_length :: proc(text: string, index: int) -> int {
-	if index + len(NARROW_NO_BREAK_SPACE) <= len(text) {
-		matched := true
-		for byte_value, i in NARROW_NO_BREAK_SPACE {
-			if text[index + i] != byte_value {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return len(NARROW_NO_BREAK_SPACE)
-		}
+	if match_bytes_at(text, index, NARROW_NO_BREAK_SPACE[:]) {
+		return len(NARROW_NO_BREAK_SPACE)
 	}
-	if index + len(NARROW_NB_SPACE) <= len(text) {
-		matched := true
-		for byte_value, i in NARROW_NB_SPACE {
-			if text[index + i] != byte_value {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return len(NARROW_NB_SPACE)
-		}
+	if match_bytes_at(text, index, NARROW_NB_SPACE[:]) {
+		return len(NARROW_NB_SPACE)
 	}
 	return 0
 }
@@ -297,13 +293,13 @@ existing_path :: proc(raw: string, working_dir: string) -> (string, bool) {
 	if !filepath.is_abs(path) {
 		path = join_path(working_dir, path)
 	}
-	if file_exists(path) {
+	if os.is_file(path) {
 		return path, true
 	}
-	if other, swapped := swap_space_before_ampm(path, true); swapped && file_exists(other) {
+	if other, swapped := swap_space_before_ampm(path, true); swapped && os.is_file(other) {
 		return other, true
 	}
-	if other, swapped := swap_space_before_ampm(path, false); swapped && file_exists(other) {
+	if other, swapped := swap_space_before_ampm(path, false); swapped && os.is_file(other) {
 		return other, true
 	}
 	return "", false
@@ -335,18 +331,8 @@ image_mime :: proc(data: []byte) -> string {
 	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
 		return "image/webp"
 	}
-	png_signature := [?]u8{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
-	if len(data) >= len(png_signature) {
-		matched := true
-		for byte_value, i in png_signature {
-			if data[i] != byte_value {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return "image/png"
-		}
+	if strings.has_prefix(string(data), "\x89PNG\r\n\x1a\n") {
+		return "image/png"
 	}
 	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
 		return "image/jpeg"
