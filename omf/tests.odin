@@ -904,3 +904,28 @@ test_incomplete_replies_stop :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.status, STATUS_ERROR)
 	testing.expect(t, strings.contains(result.summary, "incomplete"))
 }
+
+// 目标：skill 只能由 skill:名称 启动，旧的 /名称 不再生效。
+@(test)
+test_expand_skill_prefix :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	cwd := join_path(temp, fmt.aprintf("omf-skill-{}", random_suffix(8)))
+	defer os.remove_all(cwd)
+	skill_dir := join_path(cwd, ".omf", "skills", "demo-skill")
+	testing.expect(t, make_dirs(skill_dir))
+	testing.expect(
+		t,
+		write_text(join_path(skill_dir, "SKILL.md"), "---\nname: demo-skill\ndescription: demo\n---\n"),
+	)
+
+	expanded, ok := expand_skill(cwd, "skill:demo-skill do it")
+	testing.expect(t, ok)
+	testing.expect(t, strings.contains(expanded, "Use the `demo-skill` skill"))
+	testing.expect(t, strings.contains(expanded, "do it"))
+
+	_, old_ok := expand_skill(cwd, "/demo-skill")
+	testing.expect(t, !old_ok)
+	_, empty_ok := expand_skill(cwd, "skill:")
+	testing.expect(t, !empty_ok)
+}
