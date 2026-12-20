@@ -9,6 +9,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import lineedit "../lineedit"
 import omf "../omf"
 
 // test_home 返回一个本次测试专属的临时目录路径；调用方负责清理。
@@ -82,6 +83,64 @@ test_signal_handler_interrupts_active_agent :: proc(t: ^testing.T) {
 	testing.expect(t, !omf.agent_interrupt_pending(&agent))
 }
 
+reset_completions :: proc(out: ^[dynamic]lineedit.Completion) {
+	for item in out^ {
+		delete(item.text)
+		delete(item.description)
+	}
+	clear(out)
+}
+
+// 目标：命令补全只在整行是一个命令时触发：/ 前缀给内置命令，skill: 前缀给 skill 名称。
+@(test)
+test_command_complete :: proc(t: ^testing.T) {
+	state := Completer_State{}
+	defer completer_state_destroy(&state)
+	demo_text, demo_text_error := strings.clone("skill:demo", context.allocator)
+	demo_desc, demo_desc_error := strings.clone("demo skill", context.allocator)
+	testing.expect(t, demo_text_error == nil && demo_desc_error == nil)
+	append(&state.skills, Command_Info{text = demo_text, description = demo_desc})
+
+	out := make([dynamic]lineedit.Completion)
+	defer {
+		reset_completions(&out)
+		delete(out)
+	}
+
+	command_complete(&state, "/", 1, &out)
+	testing.expect_value(t, len(out), len(INTERACTIVE_COMMANDS) + 1)
+	testing.expect_value(t, out[len(INTERACTIVE_COMMANDS)].text, "skill:demo")
+
+	reset_completions(&out)
+	command_complete(&state, "/s", 2, &out)
+	testing.expect_value(t, len(out), 2)
+	testing.expect_value(t, out[0].text, "/status")
+	testing.expect_value(t, out[1].text, "/skills")
+
+	reset_completions(&out)
+	command_complete(&state, "/de", 3, &out)
+	testing.expect_value(t, len(out), 0)
+
+	reset_completions(&out)
+	command_complete(&state, "sk", 2, &out)
+	testing.expect_value(t, len(out), 1)
+	testing.expect_value(t, out[0].text, "skill:demo")
+	testing.expect_value(t, out[0].description, "demo skill")
+
+	reset_completions(&out)
+	command_complete(&state, "skill:de", 8, &out)
+	testing.expect_value(t, len(out), 1)
+	testing.expect_value(t, out[0].text, "skill:demo")
+
+	reset_completions(&out)
+	command_complete(&state, "/help arg", 9, &out)
+	testing.expect_value(t, len(out), 0)
+
+	reset_completions(&out)
+	command_complete(&state, "plain", 5, &out)
+	testing.expect_value(t, len(out), 0)
+}
+
 // 目标：续上 headless 会话时，新任务会作为新消息接上去，而不是被丢掉。
 @(test)
 test_headless_resume_adds_task :: proc(t: ^testing.T) {
@@ -122,4 +181,155 @@ test_skills_banner :: proc(t: ^testing.T) {
 	banner := skills_banner(home)
 	testing.expect(t, strings.has_prefix(banner, "[Skills]\n  "))
 	testing.expect(t, strings.contains(banner, "demo-skill"))
+}
+
+// Completion_Term 是补全测试用的最小终端，只记录输出。
+Completion_Term :: struct {
+	written: [dynamic]u8,
+}
+
+completion_term_transport :: proc(term: ^Completion_Term) -> lineedit.Transport {
+	return lineedit.Transport {
+		ctx = term,
+		read = completion_term_read,
+		write = completion_term_write,
+		size = completion_term_size,
+		enter_raw = completion_term_enter_raw,
+		leave_raw = completion_term_leave_raw,
+	}
+}
+
+completion_term_read :: proc(
+	ctx: rawptr,
+	buf: []u8,
+	timeout_ms: int,
+) -> (n: int, timed_out: bool, eof: bool) {
+	_, _, _ = ctx, buf, timeout_ms
+	return 0, false, true
+}
+
+completion_term_write :: proc(ctx: rawptr, data: []u8) -> bool {
+	term := cast(^Completion_Term)ctx
+	append(&term.written, ..data)
+	return true
+}
+
+completion_term_size :: proc(ctx: rawptr) -> (cols, rows: int) {
+	_ = ctx
+	return 80, 24
+}
+
+completion_term_enter_raw :: proc(ctx: rawptr) -> bool {
+	_ = ctx
+	return true
+}
+
+completion_term_leave_raw :: proc(ctx: rawptr) -> bool {
+	_ = ctx
+	return true
+}
+
+// 目标：在真实的 lineedit 编辑循环里，skill:xxx 补全能把整段 token 换成候选。
+@(test)
+test_skill_completion_with_lineedit :: proc(t: ^testing.T) {
+	state := Completer_State{}
+	defer completer_state_destroy(&state)
+	demo_text, demo_text_error := strings.clone("skill:demo", context.allocator)
+	demo_desc, demo_desc_error := strings.clone("demo skill", context.allocator)
+	testing.expect(t, demo_text_error == nil && demo_desc_error == nil)
+	append(&state.skills, Command_Info{text = demo_text, description = demo_desc})
+
+	term := Completion_Term{}
+	le: lineedit.Line_Editor
+	testing.expect(t, lineedit.line_editor_init_transport(&le, completion_term_transport(&term)))
+	defer {
+		lineedit.line_editor_destroy(&le)
+		delete(term.written)
+	}
+	le.config.completer = lineedit.Completer{ctx = &state, complete = command_complete}
+	testing.expect(t, lineedit.line_editor_begin(&le, "> "))
+
+	data := "skill:\t"
+	_, status := lineedit.line_editor_feed(&le, transmute([]u8)data)
+	testing.expect_value(t, status, lineedit.Feed_Status.Continue)
+
+	enter := "\r"
+	line, submit_status := lineedit.line_editor_feed(&le, transmute([]u8)enter)
+	testing.expect_value(t, submit_status, lineedit.Feed_Status.Submitted)
+	testing.expect_value(t, line, "skill:demo")
+	delete(line)
+}
+
+// 目标：skill: 有多个候选时，第一次 Tab 只弹菜单并保持公共前缀，第二次 Tab 选中第一个。
+@(test)
+test_skill_completion_menu_with_lineedit :: proc(t: ^testing.T) {
+	state := Completer_State{}
+	defer completer_state_destroy(&state)
+	for name in ([?]string{"demo", "demo2"}) {
+		text, text_error := strings.concatenate({"skill:", name}, context.allocator)
+		desc, desc_error := strings.clone("demo skill", context.allocator)
+		testing.expect(t, text_error == nil && desc_error == nil)
+		append(&state.skills, Command_Info{text = text, description = desc})
+	}
+
+	term := Completion_Term{}
+	le: lineedit.Line_Editor
+	testing.expect(t, lineedit.line_editor_init_transport(&le, completion_term_transport(&term)))
+	defer {
+		lineedit.line_editor_destroy(&le)
+		delete(term.written)
+	}
+	le.config.completer = lineedit.Completer{ctx = &state, complete = command_complete}
+	testing.expect(t, lineedit.line_editor_begin(&le, "> "))
+
+	data := "skill:\t"
+	_, status := lineedit.line_editor_feed(&le, transmute([]u8)data)
+	testing.expect_value(t, status, lineedit.Feed_Status.Continue)
+
+	tab := "\t"
+	_, status = lineedit.line_editor_feed(&le, transmute([]u8)tab)
+	testing.expect_value(t, status, lineedit.Feed_Status.Continue)
+
+	enter := "\r"
+	line, submit_status := lineedit.line_editor_feed(&le, transmute([]u8)enter)
+	testing.expect_value(t, submit_status, lineedit.Feed_Status.Submitted)
+	testing.expect_value(t, line, "skill:demo")
+	delete(line)
+}
+
+// 目标：/ 的 Tab 菜单同时列出内置命令和 skill:名称，连续 Tab 可以选中 skill 项。
+@(test)
+test_slash_menu_selects_skill_with_lineedit :: proc(t: ^testing.T) {
+	state := Completer_State{}
+	defer completer_state_destroy(&state)
+	demo_text, demo_text_error := strings.clone("skill:demo", context.allocator)
+	demo_desc, demo_desc_error := strings.clone("demo skill", context.allocator)
+	testing.expect(t, demo_text_error == nil && demo_desc_error == nil)
+	append(&state.skills, Command_Info{text = demo_text, description = demo_desc})
+
+	term := Completion_Term{}
+	le: lineedit.Line_Editor
+	testing.expect(t, lineedit.line_editor_init_transport(&le, completion_term_transport(&term)))
+	defer {
+		lineedit.line_editor_destroy(&le)
+		delete(term.written)
+	}
+	le.config.completer = lineedit.Completer{ctx = &state, complete = command_complete}
+	testing.expect(t, lineedit.line_editor_begin(&le, "> "))
+
+	data := "/\t"
+	_, status := lineedit.line_editor_feed(&le, transmute([]u8)data)
+	testing.expect_value(t, status, lineedit.Feed_Status.Continue)
+
+	tab := "\t"
+	for _ in 0 ..< len(INTERACTIVE_COMMANDS) + 1 {
+		_, status = lineedit.line_editor_feed(&le, transmute([]u8)tab)
+		testing.expect_value(t, status, lineedit.Feed_Status.Continue)
+	}
+
+	enter := "\r"
+	line, submit_status := lineedit.line_editor_feed(&le, transmute([]u8)enter)
+	testing.expect_value(t, submit_status, lineedit.Feed_Status.Submitted)
+	testing.expect_value(t, line, "skill:demo")
+	delete(line)
 }

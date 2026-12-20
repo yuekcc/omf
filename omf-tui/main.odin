@@ -12,10 +12,10 @@ package main
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:bufio"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import lineedit "../lineedit"
 import omf "../omf"
 
 USAGE :: "usage: omf [-h] [--version] [--sessions] [--skills] [-p TASK] [--resume ID] \n" +
@@ -27,7 +27,7 @@ HELP :: `commands:
   /skills          list the skills this session is told about
   /transcript      show the transcript file path
   /help            this text
-Any other /name that is a skill is sent as the message that asks for it. Anything else goes to the model.`
+Any other argument that starts with skill:<name> is sent as the message that asks for that skill. Anything else goes to the model.`
 
 // --- 中断 ---
 
@@ -307,6 +307,112 @@ run :: proc(argv: []string) -> int {
 	return run_interactive(agent)
 }
 
+// Command_Info 是交互补全菜单的一项。
+Command_Info :: struct {
+	text:        string,
+	description: string,
+}
+
+INTERACTIVE_COMMANDS := [?]Command_Info{
+	{"/quit", "exit"},
+	{"/exit", "exit"},
+	{"/q", "exit"},
+	{"/help", "show this help"},
+	{"/status", "show turn and token counters"},
+	{"/transcript", "show transcript path"},
+	{"/skills", "list discovered skills"},
+}
+
+// Completer_State 保存会话开始时读到的 skill 命令，供 Tab 补全重复使用。
+Completer_State :: struct {
+	skills: [dynamic]Command_Info,
+}
+
+completer_state_init :: proc(state: ^Completer_State, cwd: string) {
+	for skill in omf.skills_list(cwd) {
+		description := skill.description
+		if description == "" {
+			description = "(no description)"
+		}
+		text, text_error := strings.concatenate({omf.SKILL_PREFIX, skill.name}, context.allocator)
+		if text_error != nil {
+			continue
+		}
+		desc, desc_error := strings.clone(description, context.allocator)
+		if desc_error != nil {
+			delete(text)
+			continue
+		}
+		append(&state.skills, Command_Info{text = text, description = desc})
+	}
+}
+
+completer_state_destroy :: proc(state: ^Completer_State) {
+	for item in state.skills {
+		delete(item.text)
+		delete(item.description)
+	}
+	delete(state.skills)
+}
+
+append_completion :: proc(out: ^[dynamic]lineedit.Completion, command: Command_Info) {
+	for item in out^ {
+		if item.text == command.text {
+			return
+		}
+	}
+	text, text_error := strings.clone(command.text, context.allocator)
+	if text_error != nil {
+		return
+	}
+	desc, desc_error := strings.clone(command.description, context.allocator)
+	if desc_error != nil {
+		delete(text)
+		return
+	}
+	append(out, lineedit.Completion{text = text, description = desc})
+}
+
+// command_complete 只补全整行就是一个命令的情况；带空格参数后不再补全。
+// /前缀 补内置命令，单独的 / 还会列出所有 skill:名称；skill:前缀补 skill 名称。
+command_complete :: proc(
+	ctx: rawptr,
+	line: string,
+	cursor: int,
+	out: ^[dynamic]lineedit.Completion,
+) {
+	_ = cursor
+	state := cast(^Completer_State)ctx
+	token := strings.trim_left_space(line)
+	if len(token) == 0 {
+		return
+	}
+	for i in 0 ..< len(token) {
+		switch token[i] {
+		case ' ', '\t', '\n', '\r':
+			return
+		}
+	}
+	if token[0] == '/' {
+		for command in INTERACTIVE_COMMANDS {
+			if strings.has_prefix(command.text, token) {
+				append_completion(out, command)
+			}
+		}
+		if token == "/" {
+			for skill in state.skills {
+				append_completion(out, skill)
+			}
+		}
+		return
+	}
+	for skill in state.skills {
+		if strings.has_prefix(skill.text, token) {
+			append_completion(out, skill)
+		}
+	}
+}
+
 // interactive_command 处理 /开头的内置命令；返回是否已处理以及是否退出。
 interactive_command :: proc(agent: ^omf.Agent, text: string) -> (handled: bool, quit: bool) {
 	switch text {
@@ -340,30 +446,52 @@ run_interactive :: proc(agent: ^omf.Agent) -> int {
 	omf.agent_on_event(agent, renderer_event, renderer)
 	renderer_banner(renderer, agent, resumed)
 
-	reader: bufio.Reader
-	bufio.reader_init(&reader, os.to_reader(os.stdin))
-	defer bufio.reader_destroy(&reader)
+	editor: lineedit.Line_Editor
+	if !lineedit.line_editor_init_file(&editor, os.stdin, os.stdout) {
+		omf.warn("[omf] failed to initialize line editor")
+		return 1
+	}
+	defer lineedit.line_editor_destroy(&editor)
+	stdin_tty := os.is_tty(os.stdin)
+
+	completer := Completer_State{}
+	completer_state_init(&completer, omf.agent_workdir(agent))
+	defer completer_state_destroy(&completer)
+	editor.config.completer = lineedit.Completer{ctx = &completer, complete = command_complete}
 
 	// 交互模式的循环长度由人决定，这是它本来就要一直转的那种循环。
 	for {
-		fmt.fprint(os.stdout, "> ")
-		line, read_error := bufio.reader_read_string(&reader, '\n')
-		at_end := read_error != nil
-		if at_end && len(strings.trim_space(line)) == 0 {
+		if stdin_tty {
+			// 每行读完都会离开 raw，让回合运行期间的 Ctrl-C 仍然是 SIGINT。
+			_ = lineedit.line_editor_enter_raw(&editor)
+		} else {
+			fmt.fprint(os.stdout, "> ")
+		}
+		line, status := lineedit.line_editor_read_line(&editor, "> ")
+		lineedit.line_editor_leave_raw(&editor)
+		switch status {
+		case .Cancel:
+			// 在提示符上按 Ctrl-C：清掉这一行，不结束会话。
+			continue
+		case .Eof:
 			if omf.agent_interrupt_pending(agent) {
-				// 在提示符上按 Ctrl-C：清掉这一行，不结束会话。
 				omf.agent_clear_interrupt(agent)
 				fmt.println()
 				continue
 			}
 			fmt.println()
 			return 0
+		case .Error:
+			fmt.println()
+			return 1
+		case .Ok:
 		}
 		// 读阻塞时按的 Ctrl-C 只清掉提示符上的一行，不能把接下来这条消息当成中断。
 		if omf.agent_interrupt_pending(agent) {
 			omf.agent_clear_interrupt(agent)
 		}
 		text := strings.trim_space(line)
+		delete(line)
 		if len(text) == 0 {
 			continue
 		}
@@ -396,10 +524,6 @@ run_interactive :: proc(agent: ^omf.Agent) -> int {
 					)
 				}
 			}
-		}
-		if at_end {
-			fmt.println()
-			return 0
 		}
 	}
 }
