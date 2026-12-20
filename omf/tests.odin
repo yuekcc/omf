@@ -136,6 +136,13 @@ test_config_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, back.max_turns, 0)
 	testing.expect_value(t, back.workdir, "/tmp/work")
 	testing.expect_value(t, back.model, config.model)
+	testing.expect_value(t, back.context_files, true)
+	object["context_files"] = json.Boolean(false)
+	back = config_from_json(object, "/tmp/home")
+	testing.expect_value(t, back.context_files, false)
+	delete_key(&object, "context_files")
+	back = config_from_json(object, "/tmp/home")
+	testing.expect_value(t, back.context_files, true)
 	empty := config_to_json(default_config("/tmp/work", false))
 	empty["workdir"] = json.String("")
 	back_empty := config_from_json(empty, "/tmp/home")
@@ -415,6 +422,38 @@ test_project_files_ignores_claude_md :: proc(t: ^testing.T) {
 	found := project_files(base)
 	testing.expect_value(t, len(found), 1)
 	testing.expect(t, equal_path(found[0], join_path(base, "AGENTS.md")))
+}
+
+// 目标：context_files 为 false 时不拼全局和项目记忆；为 true 时用 append_context 标签包装。
+@(test)
+test_context_files_switch :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	base := join_path(temp, fmt.aprintf("ctx-{}", random_suffix(8)))
+	defer os.remove_all(base)
+	make_dirs(join_path(base, ".git"))
+	write_text(join_path(base, "AGENTS.md"), "project rules")
+	project_path := display_path(join_path(base, "AGENTS.md"))
+
+	off := prompt_sections(base, false)
+	for section in off {
+		testing.expect(t, !strings.contains(section, "<append_context"))
+		testing.expect(t, !strings.contains(section, "## Global memory"))
+		testing.expect(t, !strings.contains(section, "## Project memory"))
+	}
+
+	on := prompt_sections(base, true)
+	found_project := false
+	for section in on {
+		if strings.contains(section, project_path) {
+			found_project = true
+			testing.expect(t, strings.contains(section, "## Project memory"))
+			testing.expect(t, strings.contains(section, fmt.aprintf(`<append_context path="{}">`, escape_xml(project_path))))
+			testing.expect(t, strings.contains(section, "project rules"))
+			testing.expect(t, strings.contains(section, "</append_context>"))
+		}
+	}
+	testing.expect(t, found_project)
 }
 
 // 目标：仓库根就是 cwd（或不在 git 仓库里）时，project_files 不会走到仓库外面。

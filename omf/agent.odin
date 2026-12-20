@@ -447,7 +447,7 @@ start :: proc(agent: ^Agent) -> bool {
 	load_config(agent)
 	load_prompt(agent)
 	// Tools、环境、skills、AGENTS.md 这些节拼在 system 提示词里。
-	agent.prompt = build_system_prompt(agent.prompt, agent.cfg.workdir)
+	agent.prompt = build_system_prompt(agent.prompt, agent.cfg.workdir, agent.cfg.context_files)
 	if resumed {
 		repaired := provider_pair_calls(&agent.items, NO_RESULT)
 		if repaired > 0 {

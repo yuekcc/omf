@@ -329,33 +329,47 @@ skills_prompt_block :: proc(cwd: string) -> string {
 	return strings.to_string(b)
 }
 
-// global_memory 是人共享的全局 AGENTS.md：~/.agents/AGENTS.md。
+// global_memory_path 是人共享的全局 AGENTS.md：~/.agents/AGENTS.md。
 @(private)
-global_memory :: proc() -> (string, bool) {
+global_memory_path :: proc() -> string {
 	home, ok := user_home()
 	if !ok {
-		return "", false
+		return ""
 	}
-	path := join_path(home, ".agents", "AGENTS.md")
-	if !file_exists(path) {
+	return join_path(home, ".agents", "AGENTS.md")
+}
+
+// global_memory 读全局 AGENTS.md；文件不存在或没有 home 目录时返回 false。
+@(private)
+global_memory :: proc() -> (string, bool) {
+	path := global_memory_path()
+	if path == "" || !file_exists(path) {
 		return "", false
 	}
 	return read_text(path)
 }
 
 // prompt_sections 是拼在 system prompt 末尾的各节，顺序如下：
-// 环境、可用技能、全局记忆、项目记忆。没有内容的节不出现。
+// 环境、可用技能、全局记忆、项目记忆。没有内容的节不出现。load_context 为 false 时不拼记忆。
 @(private)
-prompt_sections :: proc(cwd: string) -> []string {
+prompt_sections :: proc(cwd: string, load_context: bool) -> []string {
 	sections := make([dynamic]string, 0, 8)
 	append(&sections, environment_section(cwd))
 	if block := skills_prompt_block(cwd); block != "" {
 		append(&sections, fmt.aprintf("## Available skills\n\n{}\n", block))
 	}
+	if !load_context {
+		return sections[:]
+	}
 	if text, ok := global_memory(); ok {
+		path := global_memory_path()
 		append(
 			&sections,
-			fmt.aprintf("## Global memory (AGENTS.md)\n\n<global_agent_md>\n{}\n</global_agent_md>\n", text),
+			fmt.aprintf(
+				"## Global memory (AGENTS.md)\n\n<append_context path=\"{}\">\n{}\n</append_context>\n",
+				escape_xml(display_path(path)),
+				text,
+			),
 		)
 	}
 	for path in project_files(cwd) {
@@ -363,8 +377,9 @@ prompt_sections :: proc(cwd: string) -> []string {
 			append(
 				&sections,
 				fmt.aprintf(
-					"## Project memory ({})\n\n<project_agent_md>\n{}\n</project_agent_md>\n",
+					"## Project memory ({})\n\n<append_context path=\"{}\">\n{}\n</append_context>\n",
 					display_path(path),
+					escape_xml(display_path(path)),
 					text,
 				),
 			)
@@ -376,7 +391,7 @@ prompt_sections :: proc(cwd: string) -> []string {
 // build_system_prompt 拼出完整的 system prompt：prompt.md 正文加 `## Tools`，再加各个分节，
 // 各节之间空一行。
 @(private)
-build_system_prompt :: proc(base, cwd: string) -> string {
+build_system_prompt :: proc(base, cwd: string, load_context: bool) -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, base)
 	if !strings.has_suffix(base, "\n") {
@@ -385,7 +400,7 @@ build_system_prompt :: proc(base, cwd: string) -> string {
 	strings.write_string(&b, "\n## Tools\n")
 	strings.write_string(&b, tool_prompt_section())
 	strings.write_string(&b, "\n")
-	for section in prompt_sections(cwd) {
+	for section in prompt_sections(cwd, load_context) {
 		if len(section) == 0 {
 			continue
 		}
