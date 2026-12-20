@@ -11,8 +11,6 @@ import "core:path/filepath"
 import "core:strings"
 
 @(private)
-PROJECT_FILES := [?]string{"AGENTS.md", "CLAUDE.md"}
-@(private)
 SKILL_FILE_NAME :: "SKILL.md"
 @(private)
 SKILL_TEXT_LIMIT :: 8000
@@ -243,7 +241,7 @@ parent_dir :: proc(path: string) -> string {
 	return parent
 }
 
-// project_files 是仓库根到 cwd 之间的 AGENTS.md（或 CLAUDE.md），从外往里。
+// project_files 是仓库根到 cwd 之间各目录的 AGENTS.md，从外往里。
 @(private)
 project_files :: proc(cwd: string) -> []string {
 	resolved := absolute_path(cwd)
@@ -265,12 +263,9 @@ project_files :: proc(cwd: string) -> []string {
 	}
 	found := make([dynamic]string, 0, 4)
 	for index := len(dirs) - 1; index >= 0; index -= 1 {
-		for name in PROJECT_FILES {
-			candidate := join_path(dirs[index], name)
-			if file_exists(candidate) {
-				append(&found, candidate)
-				break
-			}
+		candidate := join_path(dirs[index], "AGENTS.md")
+		if file_exists(candidate) {
+			append(&found, candidate)
 		}
 	}
 	return found[:]

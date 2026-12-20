@@ -401,6 +401,22 @@ test_session_selection :: proc(t: ^testing.T) {
 	testing.expect(t, !none)
 }
 
+// 目标：project_files 只认 AGENTS.md，不认 CLAUDE.md。
+@(test)
+test_project_files_ignores_claude_md :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	base := join_path(temp, fmt.aprintf("claude-{}", random_suffix(8)))
+	defer os.remove_all(base)
+	make_dirs(join_path(base, ".git"))
+	write_text(join_path(base, "CLAUDE.md"), "claude only")
+	testing.expect_value(t, len(project_files(base)), 0)
+	write_text(join_path(base, "AGENTS.md"), "agents")
+	found := project_files(base)
+	testing.expect_value(t, len(found), 1)
+	testing.expect(t, equal_path(found[0], join_path(base, "AGENTS.md")))
+}
+
 // 目标：仓库根就是 cwd（或不在 git 仓库里）时，project_files 不会走到仓库外面。
 @(test)
 test_project_files_stops_at_repo_root :: proc(t: ^testing.T) {
