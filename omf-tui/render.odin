@@ -1,10 +1,11 @@
-// 朴素终端输出：没有颜色、没有 spinner、没有布局。每个事件就是几次打印。
+// 朴素终端输出：只有工具输出用灰色，没有 spinner、没有布局。每个事件就是几次打印。
 package main
 
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:terminal"
 import omf "../omf"
 
 // clean 去掉终端控制序列：模型回复、命令或输出原样写出去可能会清屏、覆盖界面或设置剪贴板。
@@ -97,11 +98,16 @@ Renderer :: struct {
 }
 
 // say 打印一行；流已经关掉时也没什么可做的，静默跳过。
-renderer_say :: proc(renderer: ^Renderer, text: string) {
+// gray 为真且流连着终端时用灰色；重定向到文件时不输出转义码。
+renderer_say :: proc(renderer: ^Renderer, text: string, gray := false) {
 	if !renderer.enabled {
 		return
 	}
 	// 写不出去（比如管道被关掉）也没有补救手段，静默跳过。
+	if gray && terminal.is_terminal(renderer.stream) {
+		fmt.fprintf(renderer.stream, "\x1b[90m{}\x1b[0m\n", clean(text))
+		return
+	}
 	fmt.fprintln(renderer.stream, clean(text))
 }
 
@@ -123,7 +129,7 @@ render_event :: proc(renderer: ^Renderer, event: omf.Agent_Event) {
 		if renderer.show_output {
 			text := strings.trim_right(event.text, "\n")
 			if len(text) > 0 {
-				renderer_say(renderer, text)
+				renderer_say(renderer, text, gray = true)
 			}
 			renderer_say(renderer, "")
 		}
