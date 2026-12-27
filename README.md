@@ -1,16 +1,17 @@
 # omf (Oh-My-Freehand)
 
-一个最小的 coding agent，拆成四个 Odin 包：`omf`（agent SDK）、`omf-tui`（命令行与交互入口）、`omf-acp`（ACP 适配器）和 `lineedit`（独立的行编辑库）。
+一个最小的 coding agent，拆成五个 Odin 包：`omf`（agent SDK）、`omf-tui`（命令行入口）、`tui`（全屏终端界面组件库）、`omf-acp`（ACP 适配器）和 `lineedit`（独立的行编辑库）。
 
 目录结构：
 
 - `cmd/omf-tui/main.odin`、`cmd/omf-acp/main.odin`：可执行入口的壳子，只调用对应包的 `run_cli`。
 - `internal/omf`：agent SDK。实现 agent loop、会话目录、skills、bash 工具和 Responses API 客户端。它不访问终端、不读取命令行参数、不安装信号处理程序。
-- `internal/omf-tui`：命令行与全屏 TUI 实现。负责参数解析、全屏 TUI、headless 运行、终端输出、Ctrl-C 和结果文件。
+- `internal/tui`：全屏终端界面组件库，不导入仓库内其它包，只依赖 `core:` / `base:` 和 `vendor:commonmark`。提供终端读写与原始模式、输入解码、行差分渲染、全屏布局、会话视图、输入区、补全、Markdown、diff、主题等组件；命令清单、帮助内容、thinking 文案、加载阶段文案、页脚文案、工具名与 bash 结果格式等应用语义都不在其中，这些由 `omf-tui` 提供。
+- `internal/omf-tui`：命令行与应用层。负责参数解析、会话选择、headless 运行、交互事件循环和 omf SDK 对接，界面组装使用 `tui` 的组件。
 - `internal/omf-acp`：ACP（Agent Client Protocol）适配器实现，让 Zed 等支持 ACP 的编辑器通过 stdio 集成 omf。
 - `internal/lineedit`：独立的行编辑库，仓库里保留但 `omf-tui` 已不再导入；交互模式改用自研的全屏输入区。
 
-`internal` 作为 Odin 的 library collection：编译和测试都带 `-collection:omf=internal`，内部导入写成 `import "omf:omf"`、`import omf_tui "omf:omf-tui"`、`import omf_acp "omf:omf-acp"`、`import "omf:lineedit"`。
+`internal` 作为 Odin 的 library collection：编译和测试都带 `-collection:omf=internal`，内部导入写成 `import "omf:omf"`、`import "omf:tui"`、`import omf_tui "omf:omf-tui"`、`import omf_acp "omf:omf-acp"`、`import "omf:lineedit"`。
 
 `omf` 系列只用 Odin 自带库与 vendor 包；模型接口用 OpenAI Responses API，HTTP 请求使用 `vendor:curl`（libcurl），Markdown 解析使用 `vendor:commonmark`（cmark），输入区编辑原语使用 `core:text/edit`，不调用外部 `curl`。
 
@@ -81,14 +82,31 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 | `home_permissions_*.odin` | 会话根目录只对自己开放（0700） |
 | `tests.odin` | SDK 侧的 `@(test)` 小测试：解析、配对、截断、编辑采纳、会话查找、图片限额 |
 
-### `internal/omf-tui`（CLI / 全屏 TUI，包名 `omf_tui`）
+### `internal/omf-tui`（CLI 与应用层，包名 `omf_tui`）
 
-入口壳子 `cmd/omf-tui/main.odin` 只调用 `omf_tui.run_cli`。
+入口壳子 `cmd/omf-tui/main.odin` 只调用 `omf_tui.run_cli`。界面组件由 `internal/tui` 提供。
 
 | 文件 | 作用 |
 | --- | --- |
-| `cli.odin` | `run_cli` 入口：参数解析、会话选择、headless / 交互分发、Ctrl-C 处理、崩溃诊断 |
-| `app.odin` | 交互事件循环、worker 线程、键盘/鼠标/粘贴处理、命令与排队消息 |
+| `cli.odin` | `run_cli` 入口：参数解析、会话选择、headless / 交互分发、崩溃诊断 |
+| `app.odin` | 交互事件循环、worker 线程、键盘/鼠标/粘贴处理、命令与排队消息，调用 `tui` 组件 |
+| `headless.odin` | headless 开场任务、运行、退出码、`result.md` |
+| `render.odin` | headless 的朴素终端渲染：把 SDK 事件写到 stderr，并去掉控制序列 |
+| `commands.odin` | 交互模式的内置命令清单和 `/help` 对话框内容 |
+| `skills_display.odin` | `--skills` 与 `/skills` 的清单，供用户阅读 |
+| `tool_format.odin` | omf 工具显示名、bash 结果状态行与正文解析 |
+| `message.odin` | thinking 块的展示：折叠提示、token 估算、预览上限和逐行着色 |
+| `interrupt.odin` | 当前会话与 Ctrl-C 中断标志，`set_active_agent` 与 `on_sigint` |
+| `console_windows.odin` | Windows 控制台绑定（`AttachConsole` / `AllocConsole`）、UTF-8 代码页与控制台事件处理程序 |
+| `signal_posix.odin` | POSIX 上的 Ctrl-C 信号处理程序（`core:sys/posix`） |
+| `tests.odin` | 本层的 `@(test)` 小测试：参数解析、渲染清洗、headless 续会话、信号处理、skills 横幅和交互界面流程 |
+
+### `internal/tui`（全屏终端界面组件，包名 `tui`）
+
+| 文件 | 作用 |
+| --- | --- |
+| `util.odin` | `now_ms` 和折叠提示里的展开按键配置 |
+| `message.odin` | 用户消息面板渲染 |
 | `fullscreen.odin` | 全屏布局、逐行绘制、置顶用户消息、对话框覆盖层、滚动条和剪贴板提取 |
 | `conversation.odin` | 有界会话记录 ring、工具输出折叠、滚动锚点、消息跳转和搜索命中 |
 | `renderer.odin` | 备用屏行差分绘制器与同步输出 |
@@ -96,14 +114,9 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 | `input_decoder.odin` | legacy 键盘、Kitty CSI-u / modifyOtherKeys、SGR 鼠标和括号粘贴解码 |
 | `editor.odin`, `prompt_layout.odin` | 自研输入区：多行编辑、历史、选区和补全弹窗接入；输入行布局 |
 | `autocomplete.odin` | `/` 命令与 `/skill:名称`、`@` 文件路径补全弹窗 |
-| `markdown.odin`, `diff_view.odin`, `message.odin`, `tool_card.odin`, `search.odin`, `dialog.odin`, `chrome.odin` | 对话视图组件：Markdown 渲染、diff、用户面板/思考块、工具卡片、搜索、对话框、加载动画和页脚 |
+| `markdown.odin`, `diff_view.odin`, `tool_card.odin`, `search.odin`, `dialog.odin`, `chrome.odin` | 对话视图组件：Markdown 渲染、diff、工具卡片、搜索、对话框、通用加载动画和页脚 |
 | `theme.odin`, `text_selection.odin`, `mouse.odin`, `mouse_interaction.odin` | 语义配色、文本选择高亮、鼠标与增强按键解析和交互 |
-| `headless.odin` | headless 开场任务、运行、退出码、`result.md` |
-| `render.odin` | headless 的朴素终端渲染：把 SDK 事件写到 stderr，并去掉控制序列 |
-| `skills_display.odin` | `--skills` 与 `/skills` 的清单，供用户阅读 |
-| `console_windows.odin` | Windows 控制台绑定（`AttachConsole` / `AllocConsole`）、UTF-8 代码页与控制台事件处理程序 |
-| `signal_posix.odin` | POSIX 上的 Ctrl-C 信号处理程序（`core:sys/posix`） |
-| `tests.odin` | TUI 侧的 `@(test)` 小测试：参数解析、渲染清洗、信号处理、输入、补全、Markdown、会话视图和 headless 续会话 |
+| `tests.odin` | 组件侧的 `@(test)` 小测试：终端工具、输入、补全、Markdown、会话视图，不依赖 `omf` |
 
 ### `internal/omf-acp`（ACP 适配器，包名 `omf_acp`）
 
@@ -118,7 +131,7 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 
 来自 ap 项目的独立行编辑库，接口见 `internal/lineedit/README.md`。它现在不再被 `omf-tui` 导入，保留在仓库里可单独使用和测试。
 
-依赖方向是单向的。`omf-tui` 和 `omf-acp` 导入 `omf`；`omf` 不引用它们。`omf` 也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏。会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
+依赖方向是单向的。`tui` 不导入仓库内其它包；`omf-tui` 导入 `omf` 和 `tui`；`omf-acp` 导入 `omf`。`omf` 也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏。会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
 
 ## SDK 宿主接口
 
@@ -218,8 +231,8 @@ ACP 侧的行为：
 
 - 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。不流式、不重试。
 - HTTP 请求使用 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。程序通过 libcurl 的进度回调结束正在等待的请求。
-- 内存：`omf` 里都用默认分配器分配、不逐个释放。`omf-tui` 的会话 ring 按上限淘汰旧行并释放对应字符串，渲染帧使用临时分配器并在每帧结束释放。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束后整体释放。空闲会话只保留目录和 id。运行测试时加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
-- Ctrl-C：宿主（`omf-tui`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。全屏 TUI 在 raw 模式下把 Ctrl-C 当普通按键（`0x03`）解码：回合运行中中断当前回合并保留草稿，空闲时清空输入；外部信号仍然通过处理程序置中断标志。在 Windows 上 raw 模式会切到 UTF-8 代码页并启用 VT 输入；退出时恢复控制台模式、备用屏、鼠标和光标。
+- 内存：`omf` 里都用默认分配器分配、不逐个释放。`tui` 的会话 ring 按上限淘汰旧行并释放对应字符串，渲染帧使用临时分配器并在每帧结束释放。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束后整体释放。空闲会话只保留目录和 id。运行测试时加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
+- Ctrl-C：宿主（`omf-tui` 的 `install_interrupt_handler`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。全屏 TUI 在 raw 模式下把 Ctrl-C 当普通按键（`0x03`）解码：回合运行中中断当前回合并保留草稿，空闲时清空输入；外部信号仍然通过处理程序置中断标志。在 Windows 上 raw 模式会切到 UTF-8 代码页并启用 VT 输入；退出时恢复控制台模式、备用屏、鼠标和光标。
 - 终止进程：超时或中断时，Windows 上命令放在 Job Object 里，`TerminateJobObject` 连同子进程一起结束（分配 Job 失败时退回 `taskkill /T`）；POSIX 上 `os.process_kill` 只终止 shell 本身，要运行长时间任务时请自行用 nohup 在后台启动它，并把输出写到日志文件。
 - Windows 上的 bash：命令不作为 `bash -lc` 的参数直接传（Git Bash 会合并引号里的反斜杠），而是放进 `__OMF_COMMAND` 环境变量再 `eval`；超过 30000 个 UTF-16 码元时写临时脚本文件。启动 bash 时设 `CHERE_INVOKING=1`，登录 profile 不会切走 workdir。
 - 手动编辑 transcript：服务接受前不改写 `transcript.last_good.json`；服务拒绝（HTTP 400，或 422 且诊断指向输入内容结构）时恢复上次被接受的版本，接上本轮新加的条目后重试一次。本轮工具执行后只在末尾追加图片的编辑接在本轮输出之后，保持已有 reasoning 的前缀不变。
@@ -246,10 +259,12 @@ ACP 侧的行为：
 
 ```bash
 odin check internal/omf -collection:omf=internal -vet -no-entry-point
+odin check internal/tui -vet -no-entry-point
 odin check cmd/omf-tui -collection:omf=internal -vet
 odin check cmd/omf-acp -collection:omf=internal -vet
 odin test internal/omf -collection:omf=internal -define:ODIN_TEST_TRACK_MEMORY=false
 odin test internal/omf-tui -collection:omf=internal -define:ODIN_TEST_TRACK_MEMORY=false
+odin test internal/tui -define:ODIN_TEST_TRACK_MEMORY=false
 odin test internal/omf-acp -collection:omf=internal -define:ODIN_TEST_TRACK_MEMORY=false
 odin test internal/lineedit -collection:omf=internal -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false
 ```
