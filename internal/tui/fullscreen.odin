@@ -6,11 +6,6 @@ import "core:fmt"
 import "core:hash"
 import "core:strings"
 
-Dialog_Placement :: enum {
-	centered,
-	bottom_sheet,
-}
-
 Pending_Preview :: struct {
 	key:    int,
 	text:   string,
@@ -20,9 +15,7 @@ Pending_Preview :: struct {
 PENDING_MAX_VISIBLE :: 4
 
 append_pending_preview :: proc(out: ^strings.Builder, preview: Pending_Preview, width: int) {
-	prefix := fmt.aprintf("[queued {}] ", preview.number)
-	used := append_clipped_text(out, prefix, width)
-	_ = used
+	used := append_clipped_text(out, fmt.tprintf("[queued {}] ", preview.number), width)
 	append_clipped_text(out, preview.text, width - used)
 }
 
@@ -373,59 +366,7 @@ paint_scrollbar_row :: proc(allocator: runtime.Allocator, th: Theme, text: strin
 	return strings.to_string(row)
 }
 
-top_visible_line_id :: proc(arena: runtime.Allocator, view: ^Conversation_View, width: int, body_rows: int) -> (top_id: Maybe(int)) {
-	used_rows := 0
-	id := conv_page_end(view)
-	pending := conv_is_following(view) && len(view.pending) > 0
-	for used_rows < body_rows && (pending || id > view.first_id) {
-		line_id: Maybe(int)
-		text: string
-		if pending {
-			text = string(view.pending[:])
-			pending = false
-		} else {
-			id -= 1
-			line_id = id
-			t, ok := conv_line_at(view, id)
-			if !ok {
-				continue
-			}
-			text = t
-		}
-		limit := 0
-		has_limit := false
-		if lid, has_lid := line_id.?; has_lid {
-			limit, has_limit = conv_tool_body_row_limit(view, lid)
-		}
-		height := transcript_line_height(arena, view, line_id, text, width, limit, has_limit)
-		skip := 0
-		if lid, has_lid := line_id.?; has_lid && lid + 1 == conv_page_end(view) {
-			skip = min(view.anchor_skip, height - 1)
-		}
-		if used_rows + height - skip > body_rows {
-			break
-		}
-		used_rows += height - skip
-		if _, has_lid := line_id.?; has_lid {
-			top_id = line_id
-		}
-	}
-	return top_id
-}
-
 // --- 行组合与覆盖层 ---
-
-append_pinned_user_row :: proc(rows_out: ^[dynamic]string, th: Theme, text: string, width: int, allocator: runtime.Allocator) {
-	row: strings.Builder
-	strings.builder_init_none(&row, allocator)
-	theme_open(&row, th, .user_panel)
-	strings.write_string(&row, text)
-	for _ in 0 ..< width - visible_width(text) {
-		strings.write_byte(&row, ' ')
-	}
-	theme_close(&row, th)
-	append(rows_out, strings.to_string(row))
-}
 
 append_fullscreen_row :: proc(rows_out: ^[dynamic]string, line: string, width: int, allocator: runtime.Allocator) {
 	row: strings.Builder
@@ -511,7 +452,6 @@ append_plain_column_slice :: proc(out: ^strings.Builder, allocator: runtime.Allo
 	if end_col <= start_col {
 		return 0
 	}
-	target_w := end_col - start_col
 	col := 0
 	emitted := 0
 	i := 0
@@ -545,7 +485,6 @@ append_plain_column_slice :: proc(out: ^strings.Builder, allocator: runtime.Allo
 		col = next_col
 		i = next_i
 	}
-	_ = target_w
 	return emitted
 }
 
@@ -670,7 +609,6 @@ render_fullscreen_conversation :: proc(
 	th: Theme,
 	search_line: Maybe(string),
 	search_query: Maybe(string),
-	dialog_placement: Dialog_Placement,
 ) {
 	a := context.temp_allocator
 	_ = allocator
@@ -823,13 +761,7 @@ render_fullscreen_conversation :: proc(
 			modal_w = max(modal_w, visible_width(line))
 		}
 		modal_w = min(modal_w, width)
-		top_offset := 0
-		switch dialog_placement {
-		case .centered:
-			top_offset = max(body_rows - shown_dialog_rows, 0) / 2
-		case .bottom_sheet:
-			top_offset = max(body_rows - shown_dialog_rows, 0)
-		}
+		top_offset := max(body_rows - shown_dialog_rows, 0) / 2
 		left_col := max(width - modal_w, 0) / 2
 		if shown_dialog_rows == len(dialog) {
 			dialog_frame = Dialog_Frame{row = body_start_row + top_offset + 1, col = left_col + 1, width = modal_w}
@@ -838,7 +770,7 @@ render_fullscreen_conversation :: proc(
 			row_idx := body_start_row + r
 			if r >= top_offset && r < top_offset + shown_dialog_rows {
 				rows_out[row_idx] = composite_overlay_row_alloc(a, th, rows_out[row_idx], dialog[r - top_offset], left_col, modal_w, width)
-			} else if dialog_placement == .centered {
+			} else {
 				rows_out[row_idx] = dim_row_alloc(a, th, rows_out[row_idx], width)
 			}
 		}

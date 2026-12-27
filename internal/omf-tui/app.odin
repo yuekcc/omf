@@ -1118,7 +1118,6 @@ app_render :: proc(app: ^App) {
 		app.theme,
 		search_line,
 		search_query,
-		.centered,
 	)
 	_ = now
 }

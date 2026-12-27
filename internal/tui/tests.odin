@@ -15,8 +15,25 @@ test_terminal_width_and_wrap :: proc(t: ^testing.T) {
 
 	var_out: strings.Builder
 	strings.builder_init_none(&var_out, a)
-	_ = append_truncated_ansi(&var_out, "\x1b[36mHello\x1b[0m 世界", 8, "...")
+	used := append_truncated_ansi(&var_out, "\x1b[36mHello\x1b[0m 世界", 8, "...")
 	testing.expect_value(t, strings.to_string(var_out), "\x1b[36mHello\x1b[0m...")
+	testing.expect_value(t, used, 8)
+
+	// 宽字符放不下剩余列时补空格，不丢列宽。
+	strings.builder_reset(&var_out)
+	used = append_truncated_ansi(&var_out, "abcdef界", 7, "")
+	testing.expect_value(t, strings.to_string(var_out), "abcdef ")
+	testing.expect_value(t, used, 7)
+	// 省略号比整行还宽时改为直接裁剪。
+	strings.builder_reset(&var_out)
+	used = append_truncated_ansi(&var_out, "abcdefgh", 2, "...")
+	testing.expect_value(t, strings.to_string(var_out), "ab")
+	testing.expect_value(t, used, 2)
+	// 提前遇到换行时返回实际输出的列宽。
+	strings.builder_reset(&var_out)
+	used = append_truncated_ansi(&var_out, "ab\ncd", 10, "...")
+	testing.expect_value(t, strings.to_string(var_out), "ab")
+	testing.expect_value(t, used, 2)
 
 	wrapped := wrap_ansi_alloc("alpha \x1b[33mbeta gammas\x1b[0m", 10, a)
 	testing.expect_value(t, wrapped, "alpha\n\x1b[33mbeta\x1b[0m\n\x1b[33mgammas\x1b[0m")
@@ -222,8 +239,10 @@ test_fullscreen_renderer_diff_and_repaint :: proc(t: ^testing.T) {
 
 	renderer_invalidate(&r)
 	testing.expect(t, renderer_needs_full_paint(&r))
-	bytes4 := renderer_render_alloc(&r, frame2, Cursor{row = 2, col = 2}, 80, a)
-	testing.expect(t, strings.contains(bytes4, "\x1b[H"))
+	short_frame := []string{"header", "footer"}
+	bytes4 := renderer_render_alloc(&r, short_frame, Cursor{row = 2, col = 2}, 80, a)
+	testing.expect(t, strings.contains(bytes4, "\x1b[2J\x1b[H"))
+	testing.expect(t, strings.contains(bytes4, "header"))
 }
 
 @(test)
@@ -294,7 +313,27 @@ test_search_state_and_highlight :: proc(t: ^testing.T) {
 
 	th := theme_init(.ansi16)
 	styled := search_highlight_alloc(a, th, "\x1b[36mRead File\x1b[0m done", "file")
-	testing.expect(t, strings.contains(styled, "\x1b[7mFile\x1b[0m"))
+	testing.expect_value(t, styled, "\x1b[36mRead \x1b[7mFile\x1b[27m\x1b[0m done")
+	across := search_highlight_alloc(a, th, "\x1b[36mRead File\x1b[0m done", "Read File done")
+	testing.expect_value(t, across, "\x1b[36m\x1b[7mRead File\x1b[0m\x1b[7m done\x1b[27m")
+	plain := search_highlight_alloc(a, theme_init(.none), "\x1b[36mRead File\x1b[0m done", "file")
+	testing.expect_value(t, plain, "\x1b[36mRead File\x1b[0m done")
+}
+
+@(test)
+test_dialog_fits_narrow_terminal :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	defer free_all(a)
+	spec := Dialog_Spec{title = "/help", lines = []string{"one line of help text"}, hint = DIALOG_HINT}
+	testing.expect_value(t, len(dialog_render_lines(a, theme_init(.none), spec, 2)), 0)
+	testing.expect_value(t, len(dialog_render_lines(a, theme_init(.none), spec, 5)), 0)
+	for cols in 6 ..= 60 {
+		lines := dialog_render_lines(a, theme_init(.none), spec, cols)
+		testing.expect_value(t, len(lines), 3)
+		for line in lines {
+			testing.expect(t, visible_width(line) <= cols)
+		}
+	}
 }
 
 @(test)
@@ -326,6 +365,23 @@ test_mouse_and_decoder :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(d.events), 1)
 	testing.expect_value(t, d.events[0].key.kind, Key_Kind.escape)
 	input_events_free(&d)
+
+	// Alt+Enter 和 Shift+Enter 保留各自的修饰键；锁键位不改变结果。
+	decoder_feed_bytes(&d, transmute([]u8)string("\x1b[13;3u\x1b[13;2u\x1b[27;3;13~\x1b[65;65u"))
+	testing.expect_value(t, len(d.events), 4)
+	testing.expect(t, d.events[0].key.kind == .enter && .alt in d.events[0].key.mods && !(.shift in d.events[0].key.mods))
+	testing.expect(t, d.events[1].key.kind == .enter && .shift in d.events[1].key.mods && !(.alt in d.events[1].key.mods))
+	testing.expect(t, d.events[2].key.kind == .enter && .alt in d.events[2].key.mods && !(.shift in d.events[2].key.mods))
+	testing.expect(t, d.events[3].key.kind == .rune && d.events[3].key.r == 'A')
+	input_events_free(&d)
+
+	// 粘贴里被超时截断的转义序列整体丢弃。
+	decoder_feed_bytes(&d, transmute([]u8)string("\x1b[200~hi\x1b[20"))
+	decoder_timeout(&d)
+	testing.expect_value(t, len(d.events), 1)
+	testing.expect_value(t, d.events[0].kind, Input_Event_Kind.paste)
+	testing.expect_value(t, d.events[0].paste_text, "hi")
+	input_events_free(&d)
 }
 
 @(test)
@@ -346,7 +402,7 @@ test_render_fullscreen_frame_to_fake_terminal :: proc(t: ^testing.T) {
 	loader := ""
 	dialog := []string{"╭─ Help ─╮", "│ hi   │", "╰───────╯"}
 	footer := []string{"", "footer top", "footer bottom", ""}
-	render_fullscreen_conversation(context.allocator, &painter, &view, &editor, loader, dialog, nil, footer, nil, th, nil, nil, .centered)
+	render_fullscreen_conversation(context.allocator, &painter, &view, &editor, loader, dialog, nil, footer, nil, th, nil, nil)
 	testing.expect(t, renderer_painted_rows(&painter) > 0)
 }
 
@@ -394,7 +450,7 @@ test_fullscreen_markdown_keeps_all_wrapped_rows :: proc(t: ^testing.T) {
 	rendered := markdown_render_alloc(a, th, long, 80, false)
 	conv_append_text(&view, rendered)
 	conv_append_text(&view, "\n")
-	render_fullscreen_conversation(a, &painter, &view, &editor, "", nil, nil, []string{"footer"}, nil, th, nil, nil, .centered)
+	render_fullscreen_conversation(a, &painter, &view, &editor, "", nil, nil, []string{"footer"}, nil, th, nil, nil)
 	found_alpha := false
 	found_omega := false
 	for row in painter.rows {
@@ -434,4 +490,27 @@ test_user_panel_rerenders_at_current_width :: proc(t: ^testing.T) {
 	testing.expect(t, transcript_line_height(a, &view, id, text, 40, 0, false) > transcript_line_height(a, &view, id, text, 100, 0, false))
 	testing.expect(t, len(view.pinned_users) == 1)
 	testing.expect_value(t, len(view.user_rows), 1)
+}
+
+@(test)
+test_pinned_users_and_user_rows_evict_with_ring :: proc(t: ^testing.T) {
+	a := context.allocator
+	view := conv_init(a)
+	defer conv_destroy(&view)
+	view.max_lines_cap = 4
+	for _ in 0 ..< 10 {
+		conv_append_user_message(&view, "message")
+	}
+	pinned := view.pinned_users[view.pinned_head:]
+	testing.expect_value(t, len(pinned), 4)
+	for user in pinned {
+		testing.expect(t, user.row >= view.first_id)
+	}
+	rows := view.user_rows[view.user_rows_head:]
+	testing.expect_value(t, len(rows), 4)
+	for row in rows {
+		testing.expect(t, row >= view.first_id)
+	}
+	row, ok := conv_user_row_before(&view, view.first_id + 2)
+	testing.expect(t, ok && row >= view.first_id)
 }

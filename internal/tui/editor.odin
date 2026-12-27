@@ -2,7 +2,6 @@
 package tui
 
 import "base:runtime"
-import "core:fmt"
 import "core:strings"
 import edit "core:text/edit"
 
@@ -484,13 +483,4 @@ editor_complete_with_enter :: proc(e: ^Editor_State, ctx: Completion_Context) ->
 		return true
 	}
 	return false
-}
-
-// 测试/调试用：返回当前补全提示的文本。
-editor_completion_info :: proc(e: ^Editor_State) -> string {
-	cand, ok := autocomplete_selected_item(&e.completion)
-	if !ok {
-		return ""
-	}
-	return fmt.aprintf("{} ({})", cand.label, cand.description)
 }

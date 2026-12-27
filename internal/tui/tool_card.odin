@@ -69,15 +69,6 @@ format_tool_header_alloc :: proc(
 	return strings.to_string(out)
 }
 
-format_tool_body_line_alloc :: proc(allocator: runtime.Allocator, th: Theme, text: string) -> string {
-	out: strings.Builder
-	strings.builder_init_none(&out, allocator)
-	theme_paint(&out, th, .border, "│ ")
-	append_sanitized_text(&out, text)
-	strings.write_byte(&out, '\n')
-	return strings.to_string(out)
-}
-
 format_tool_end_ok_alloc :: proc(allocator: runtime.Allocator, th: Theme, summary: string, duration_ms: u64) -> string {
 	out: strings.Builder
 	strings.builder_init_none(&out, allocator)
@@ -153,12 +144,4 @@ format_diff_line_alloc :: proc(allocator: runtime.Allocator, th: Theme, line: st
 	theme_close(&out, th)
 	strings.write_byte(&out, '\n')
 	return strings.to_string(out)
-}
-
-count_lines_text :: proc(text: string) -> int {
-	trimmed := strings.trim_right(text, "\r\n")
-	if len(trimmed) == 0 {
-		return 0
-	}
-	return strings.count(trimmed, "\n") + 1
 }
