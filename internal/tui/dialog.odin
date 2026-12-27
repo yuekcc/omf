@@ -1,5 +1,5 @@
-// 可滚动的内联对话框（/help 等）：在主屏幕视口内绘制带边框的卡片。
-package omf_tui
+// 可滚动的内联对话框（帮助卡片等）：在主屏幕视口内绘制带边框的卡片。
+package tui
 
 import "base:runtime"
 import "core:strings"
@@ -42,18 +42,6 @@ dialog_scroll_offset :: proc(current, total, page_size_raw: int, key: u8) -> int
 }
 
 DIALOG_HINT :: "↑/↓ scroll · PgUp/PgDn page · Esc close"
-
-DIALOG_HELP_LINES := [?]string{
-	"Enter a task to start a turn. /quit leaves.",
-	"Type / for command hints; Tab completes; Enter accepts a suggestion.",
-	"Up/Down navigate lines or history; Ctrl-P/Ctrl-N jump between your messages.",
-	"Fullscreen: Ctrl-F or /search searches the transcript (not available).",
-	"Ctrl-O toggles expanded tool output and thinking.",
-	"Ctrl-C interrupts the active turn or clears the prompt; Ctrl-D exits on empty line.",
-	"Alt+Up / Alt+Down jump between your messages when the prompt is empty.",
-	"PgUp / PgDn / End scroll the conversation; End jumps to the latest output.",
-	"Commands: /help /status /transcript /skills /quit",
-}
 
 dialog_render_lines :: proc(allocator: runtime.Allocator, th: Theme, spec: Dialog_Spec, cols_raw: int) -> []string {
 	max_cols := max(12, cols_raw - 1)

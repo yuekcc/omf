@@ -1,5 +1,5 @@
 // 输入区下方的 `/` 命令与 `@` 路径补全弹窗：子序列模糊匹配，按终端宽度裁剪。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:fmt"
@@ -9,16 +9,6 @@ import "core:strings"
 Command_Entry :: struct {
 	text:        string,
 	description: string,
-}
-
-BUILTIN_COMMANDS := [?]Command_Entry{
-	{"/quit", "exit"},
-	{"/exit", "exit"},
-	{"/q", "exit"},
-	{"/help", "show this help"},
-	{"/status", "show turn and token counters"},
-	{"/transcript", "show transcript path"},
-	{"/skills", "list discovered skills"},
 }
 
 Completion_Context :: struct {
@@ -275,41 +265,21 @@ autocomplete_refresh :: proc(
 	}
 }
 
-autocomplete_populate_commands :: proc(p: ^Autocomplete_Popup, token: string, extra: []Command_Entry) {
+autocomplete_populate_commands :: proc(p: ^Autocomplete_Popup, token: string, commands: []Command_Entry) {
 	query := token[1:]
 	has_prefix := false
 	if len(query) > 0 {
-		for cmd in BUILTIN_COMMANDS {
+		for cmd in commands {
 			body := strings.has_prefix(cmd.text, "/") ? cmd.text[1:] : cmd.text
 			if starts_with_fold_ascii(body, query) {
 				has_prefix = true
 				break
 			}
 		}
-		if !has_prefix {
-			for cmd in extra {
-				body := strings.has_prefix(cmd.text, "/") ? cmd.text[1:] : cmd.text
-				if starts_with_fold_ascii(body, query) {
-					has_prefix = true
-					break
-				}
-			}
-		}
 	}
-	for cmd in BUILTIN_COMMANDS {
+	for cmd in commands {
 		if score, ok := autocomplete_rank_command(query, cmd.text, has_prefix); ok {
 			autocomplete_append_unique_command(p, cmd.text, cmd.description, score)
-		}
-	}
-	for cmd in extra {
-		desc := "Template"
-		if strings.has_prefix(cmd.text, "/skill:") {
-			desc = "Skill"
-		} else if len(cmd.description) > 0 {
-			desc = cmd.description
-		}
-		if score, ok := autocomplete_rank_command(query, cmd.text, has_prefix); ok {
-			autocomplete_append_unique_command(p, cmd.text, desc, score)
 		}
 	}
 	sort_candidates(p.items[:])

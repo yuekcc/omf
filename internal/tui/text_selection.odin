@@ -1,5 +1,5 @@
 // 全屏文本选择的单元格范围、反色高亮与剪贴板提取。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:strings"

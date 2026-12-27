@@ -1,5 +1,5 @@
 #+build windows
-package omf_tui
+package tui
 
 import "core:os"
 import "core:sync"

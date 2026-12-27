@@ -1,5 +1,5 @@
 #+build linux, darwin, freebsd, openbsd, netbsd
-package omf_tui
+package tui
 
 import "core:c"
 import "core:os"

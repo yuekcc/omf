@@ -1,6 +1,6 @@
 // 终端颜色能力检测与语义配色。
 // 遵循 NO_COLOR、TERM=dumb、COLORTERM 和 Windows Terminal / VS Code 的环境提示。
-package omf_tui
+package tui
 
 import "core:os"
 import "core:strings"

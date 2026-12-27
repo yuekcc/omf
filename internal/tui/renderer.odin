@@ -1,6 +1,6 @@
 // 全屏备用屏的行差分绘制器。每帧提供已经裁剪到终端宽度的行；
 // 与上一帧比较后只重写变化的行，并在行尾清掉残留内容。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:strings"

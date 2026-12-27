@@ -1,5 +1,5 @@
 // 全屏 TUI 输入解码：legacy 键盘、Kitty CSI-u / modifyOtherKeys、SGR 鼠标和括号粘贴。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:strings"

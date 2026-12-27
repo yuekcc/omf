@@ -1,5 +1,5 @@
 // 只读的编辑 diff 布局：相邻删除/新增行配对，宽屏并排、窄屏上下排列。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:strings"
@@ -307,7 +307,7 @@ diff_format_preview :: proc(allocator: runtime.Allocator, th: Theme, text: strin
 	for row in rows {
 		h := diff_row_height(row, width)
 		if h > remaining {
-			hint := expanded ? "│ … diff preview limit reached" : "│ … Ctrl+O to expand future diffs"
+			hint := expanded ? "│ … diff preview limit reached" : fold_hint_future_diff
 			diff_append_cell(&out, th, hint, .tool_hint, nil, nil, width, false)
 			strings.write_byte(&out, '\n')
 			return strings.to_string(out)

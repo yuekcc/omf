@@ -1,5 +1,5 @@
 // 全屏对话布局、逐行绘制、置顶头部、对话框覆盖层、滚动条和剪贴板提取。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:fmt"

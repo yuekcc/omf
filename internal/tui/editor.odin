@@ -1,5 +1,5 @@
 // 全屏输入区：基于 core:text/edit 的文本编辑原语，外加历史、补全和鼠标选区。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:fmt"

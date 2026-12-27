@@ -1,8 +1,7 @@
 // 有界的会话记录 ring、工具折叠、滚动锚点、置顶用户消息和搜索命中。
-package omf_tui
+package tui
 
 import "base:runtime"
-import "core:fmt"
 import "core:strings"
 
 CONV_DEFAULT_MAX_LINES :: 32_768
@@ -19,8 +18,8 @@ Fold_Row :: enum {
 	diff_row,
 	diff_columns,
 	diff_hint,
-	thinking_body,
-	thinking_hint,
+	detail_body,
+	detail_hint,
 	markdown,
 	table_block,
 	user_panel,
@@ -126,7 +125,7 @@ Conversation_View :: struct {
 	pending_clipped:      bool,
 	expanded_tools:       map[string]bool,
 	tools_expanded:       bool,
-	thinking_expanded:    Maybe(bool),
+	detail_expanded:      Maybe(bool),
 	anchor:               Maybe(int),
 	anchor_skip:          int,
 	body_height:          int,
@@ -150,7 +149,7 @@ conv_init :: proc(allocator: runtime.Allocator) -> Conversation_View {
 	v.search_hit_row = nil
 	v.user_nav_row = nil
 	v.pinned_hit_row = nil
-	v.thinking_expanded = nil
+	v.detail_expanded = nil
 	v.frame_theme = theme_init(.none)
 	conv_line_init_buffers(&v)
 	return v
@@ -489,47 +488,6 @@ conv_append_tool_body_folded :: proc(v: ^Conversation_View, text: string, id: st
 	conv_append_line(v, "", id, .hint)
 }
 
-conv_append_thinking :: proc(v: ^Conversation_View, th: Theme, raw_text: string, truncated: bool) {
-	if len(v.pending) > 0 {
-		conv_flush(v)
-	}
-	text := strings.trim(raw_text, " \t\r\n")
-	compact := !truncated && is_single_line_thinking(text)
-	fold := compact ? Fold_Row.always : Fold_Row.thinking_body
-	if compact {
-		label := format_thinking_delta_alloc(v.allocator, th, "· reasoning")
-		conv_append_line(v, label, "", .always)
-		delete(label, v.allocator)
-	}
-	pos := 0
-	clipped := truncated
-	max_lines := 128
-	for _ in 0 ..< max_lines {
-		line, ok := next_line_allow_empty(text, &pos)
-		if !ok {
-			break
-		}
-		line = strings.trim_right(line, "\r")
-		prefix := utf8_prefix_max_bytes(line, CONV_MAX_LINE_BYTES - 64)
-		styled := format_thinking_delta_alloc(v.allocator, th, prefix)
-		conv_append_line(v, styled, "", fold)
-		delete(styled, v.allocator)
-		if len(prefix) < len(line) {
-			clipped = true
-		}
-	}
-	if clipped || pos < len(text) {
-		conv_append_line(v, "· reasoning preview limit reached", "", fold)
-	}
-	if !compact {
-		hint := fmt.aprintf("▸ Thought (~{} tok · Ctrl+O to expand)", max(1, len(text) / 4), allocator = v.allocator)
-		styled_hint := format_thinking_delta_alloc(v.allocator, th, hint)
-		conv_append_line(v, styled_hint, "", .thinking_hint)
-		delete(styled_hint, v.allocator)
-		delete(hint, v.allocator)
-	}
-}
-
 conv_append_tool_diff :: proc(v: ^Conversation_View, text: string, id: string) {
 	if len(text) == 0 {
 		return
@@ -614,8 +572,8 @@ conv_tool_body_width :: proc(width: int) -> int {
 	return max(1, width - 2)
 }
 
-conv_thinking_expanded :: proc(v: ^Conversation_View) -> bool {
-	if val, ok := v.thinking_expanded.?; ok {
+conv_detail_expanded :: proc(v: ^Conversation_View) -> bool {
+	if val, ok := v.detail_expanded.?; ok {
 		return val
 	}
 	return v.tools_expanded
@@ -641,7 +599,7 @@ conv_layout_tools :: proc(v: ^Conversation_View, width: int) {
 	for id in start ..< conv_end(v) {
 		line := conv_line(v, id)
 		switch line.fold {
-		case .always, .output_title, .thinking_body, .thinking_hint, .markdown, .table_block, .user_panel:
+		case .always, .output_title, .detail_body, .detail_hint, .markdown, .table_block, .user_panel:
 		case .body:
 			if !in_body {
 				remaining = int(line.preview_budget)
@@ -724,7 +682,7 @@ conv_clear_tool_overrides :: proc(v: ^Conversation_View) {
 conv_set_tools_expanded :: proc(v: ^Conversation_View, enabled: bool) {
 	v.mouse_gesture = nil
 	v.tools_expanded = enabled
-	v.thinking_expanded = enabled
+	v.detail_expanded = enabled
 	conv_clear_tool_overrides(v)
 }
 
@@ -899,13 +857,13 @@ conv_line_at :: proc(v: ^Conversation_View, id: int) -> (text: string, ok: bool)
 			return line.text, true
 		}
 		return "", false
-	case .thinking_body:
-		if conv_thinking_expanded(v) {
+	case .detail_body:
+		if conv_detail_expanded(v) {
 			return line.text, true
 		}
 		return "", false
-	case .thinking_hint:
-		if conv_thinking_expanded(v) {
+	case .detail_hint:
+		if conv_detail_expanded(v) {
 			return "", false
 		}
 		return line.text, true
@@ -926,7 +884,7 @@ conv_line_at :: proc(v: ^Conversation_View, id: int) -> (text: string, ok: bool)
 		if conv_line_expanded(v, line) {
 			return "│ (click to collapse diff)", true
 		}
-		return "│ … more diff (click or Ctrl+O)", true
+		return fold_hint_diff, true
 	case .hint:
 		if !line.foldable {
 			return "", false

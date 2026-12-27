@@ -12,6 +12,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import "omf:omf"
+import "omf:tui"
 
 Dialog_Kind :: enum {
 	help,
@@ -52,18 +53,18 @@ Turn_Job :: struct {
 App :: struct {
 	allocator:          runtime.Allocator,
 	agent:              ^omf.Agent,
-	theme:              Theme,
-	view:               Conversation_View,
-	editor:             Editor_State,
-	painter:            Fullscreen_Renderer,
-	decoder:            Input_Decoder,
-	loader:             Loader,
-	search:             Search_State,
+	theme:              tui.Theme,
+	view:               tui.Conversation_View,
+	editor:             tui.Editor_State,
+	painter:            tui.Fullscreen_Renderer,
+	decoder:            tui.Input_Decoder,
+	loader:             tui.Loader,
+	search:             tui.Search_State,
 	search_active:      bool,
 	dialog:             Maybe(Dialog_Kind),
 	dialog_scroll:      int,
-	completion_ctx:     Completion_Context,
-	skill_commands:     [dynamic]Command_Entry,
+	completion_ctx:     tui.Completion_Context,
+	commands:           [dynamic]tui.Command_Entry,
 	queued:             [dynamic]Turn_Request,
 	turn_active:        bool,
 	turn_started_ms:    i64,
@@ -78,42 +79,42 @@ App :: struct {
 	current_tool_name:  string,
 	current_tool_command: string,
 	current_tool_start_ms: i64,
-	last_size:          Size,
+	last_size:          tui.Size,
 	frame_arena:        mem.Dynamic_Arena,
 }
 
-
-
-now_ms :: proc() -> i64 {
-	return i64(time.now()._nsec / 1_000_000)
-}
 
 // --- 初始化和清理 ---
 
 app_init :: proc(app: ^App, agent: ^omf.Agent) {
 	app.allocator = context.allocator
 	app.agent = agent
-	app.theme = theme_init(theme_detect(os.is_tty(os.stdout)))
-	app.view = conv_init(app.allocator)
-	editor_init(&app.editor, app.allocator)
-	app.painter = renderer_init(app.allocator)
-	app.decoder = decoder_make(app.allocator)
-	app.search = search_state_init(app.allocator)
-	app.loader = Loader{}
+	app.theme = tui.theme_init(tui.theme_detect(os.is_tty(os.stdout)))
+	app.view = tui.conv_init(app.allocator)
+	tui.editor_init(&app.editor, app.allocator)
+	app.painter = tui.renderer_init(app.allocator)
+	app.decoder = tui.decoder_make(app.allocator)
+	app.search = tui.search_state_init(app.allocator)
+	app.loader = tui.Loader{}
 	app.search_active = false
 	app.dialog = nil
 	app.dialog_scroll = 0
-	app.skill_commands = make([dynamic]Command_Entry, 0, 8, app.allocator)
-	cwd := omf.agent_workdir(agent)
-	for skill in omf.skills_list(cwd) {
-		desc := len(skill.description) > 0 ? strings.clone(skill.description, app.allocator) : strings.clone("(no description)", app.allocator)
-		append(&app.skill_commands, Command_Entry{
-			text = fmt.aprintf("/skill:{}", skill.name, allocator = app.allocator),
-			description = desc,
+	app.commands = make([dynamic]tui.Command_Entry, 0, len(COMMANDS) + 4, app.allocator)
+	for cmd in COMMANDS {
+		append(&app.commands, tui.Command_Entry{
+			text = strings.clone(cmd.text, app.allocator),
+			description = strings.clone(cmd.description, app.allocator),
 		})
 	}
-	app.completion_ctx = Completion_Context{
-		commands = app.skill_commands[:],
+	cwd := omf.agent_workdir(agent)
+	for skill in omf.skills_list(cwd) {
+		append(&app.commands, tui.Command_Entry{
+			text = fmt.aprintf("/skill:{}", skill.name, allocator = app.allocator),
+			description = strings.clone("Skill", app.allocator),
+		})
+	}
+	app.completion_ctx = tui.Completion_Context{
+		commands = app.commands[:],
 		cwd = cwd,
 	}
 	app.queued = make([dynamic]Turn_Request, 0, 4, app.allocator)
@@ -124,9 +125,10 @@ app_init :: proc(app: ^App, agent: ^omf.Agent) {
 	app.current_tool_id = ""
 	app.current_tool_name = ""
 	app.current_tool_command = ""
-	app.last_size = term_size()
+	app.last_size = tui.term_size()
 	app.dirty = true
 	app.quit = false
+	tui.set_fold_key_hint("Ctrl+O")
 	omf.agent_on_event(agent, worker_event_handler, app)
 }
 
@@ -146,21 +148,21 @@ app_destroy :: proc(app: ^App) {
 		delete(req.message, app.allocator)
 	}
 	delete(app.queued)
-	for cmd in app.skill_commands {
+	for cmd in app.commands {
 		delete(cmd.text, app.allocator)
 		delete(cmd.description, app.allocator)
 	}
-	delete(app.skill_commands)
+	delete(app.commands)
 	// pending_events / pump_buffer 里可能还有未处理的事件。
 	app_free_events(&app.pending_events, app.allocator)
 	app_free_events(&app.pump_buffer, app.allocator)
 	delete(app.pending_events)
 	delete(app.pump_buffer)
-	decoder_destroy(&app.decoder)
-	search_state_destroy(&app.search)
-	editor_destroy(&app.editor)
-	conv_destroy(&app.view)
-	renderer_destroy(&app.painter)
+	tui.decoder_destroy(&app.decoder)
+	tui.search_state_destroy(&app.search)
+	tui.editor_destroy(&app.editor)
+	tui.conv_destroy(&app.view)
+	tui.renderer_destroy(&app.painter)
 }
 
 app_free_events :: proc(events: ^[dynamic]Ui_Event, allocator: runtime.Allocator) {
@@ -257,15 +259,40 @@ app_pump_events :: proc(app: ^App) {
 }
 
 app_loader_elapsed :: proc(app: ^App) -> u64 {
-	now := now_ms()
+	now := tui.now_ms()
 	if now <= app.turn_started_ms {
 		return 0
 	}
 	return u64(now - app.turn_started_ms)
 }
 
+Loader_Phase :: enum {
+	thinking,
+	streaming,
+	tool,
+	retrying,
+	compacting,
+}
+
+loader_phase_view :: proc(phase: Loader_Phase) -> (label: string, role: tui.Role, ellipsis: bool) {
+	switch phase {
+	case .thinking:
+		return "Thinking...", .user_badge, false
+	case .streaming:
+		return "Working...", .accent, false
+	case .tool:
+		return "Running", .tool_ok, true
+	case .retrying:
+		return "Retrying", .warn, true
+	case .compacting:
+		return "Compacting context...", .warn, false
+	}
+	return "", .accent, false
+}
+
 app_set_loader_phase :: proc(app: ^App, phase: Loader_Phase, detail: string) {
-	if loader_set_phase(&app.loader, phase, detail, app_loader_elapsed(app)) {
+	label, role, ellipsis := loader_phase_view(phase)
+	if tui.loader_set_state(&app.loader, label, role, detail, ellipsis, app_loader_elapsed(app)) {
 		app.dirty = true
 	}
 }
@@ -278,7 +305,7 @@ app_process_ui_event :: proc(app: ^App, ev: ^Ui_Event) {
 		text := ev.text
 		truncated := false
 		if len(text) > THINKING_PREVIEW_BYTES {
-			text = utf8_prefix_max_bytes(text, THINKING_PREVIEW_BYTES)
+			text = tui.utf8_prefix_max_bytes(text, THINKING_PREVIEW_BYTES)
 			truncated = true
 		}
 		conv_append_thinking(&app.view, app.theme, text, truncated)
@@ -307,11 +334,11 @@ app_handle_tool_start :: proc(app: ^App, ev: ^Ui_Event) {
 	if len(arg) > 0 {
 		app.current_tool_command = strings.clone(arg, app.allocator)
 	}
-	app.current_tool_start_ms = now_ms()
+	app.current_tool_start_ms = tui.now_ms()
 	app_set_loader_phase(app, .tool, ev.name)
-	cols := term_size().col
-	header := format_tool_header_alloc(app.allocator, app.theme, ev.name, app.current_tool_command, cols, .running)
-	conv_append_tool_text(&app.view, header, app.current_tool_id)
+	cols := tui.term_size().col
+	header := tui.format_tool_header_alloc(app.allocator, app.theme, tool_display_name(ev.name), app.current_tool_command, cols, .running)
+	tui.conv_append_tool_text(&app.view, header, app.current_tool_id)
 	delete(header, app.allocator)
 	app.dirty = true
 }
@@ -321,39 +348,39 @@ app_handle_tool_end :: proc(app: ^App, ev: ^Ui_Event) {
 		app_append_plain(app, ev.text)
 		return
 	}
-	cols := term_size().col
+	cols := tui.term_size().col
 	summary := ""
 	is_error := false
 	if ev.name == "bash" {
 		summary, is_error = bash_result_status(ev.text, app.allocator)
 	}
-	status := is_error ? Tool_Status.err : Tool_Status.ok
-	header := format_tool_header_alloc(app.allocator, app.theme, app.current_tool_name, app.current_tool_command, cols, status)
-	_ = conv_update_tool_header(&app.view, app.current_tool_id, header)
+	status := is_error ? tui.Tool_Status.err : tui.Tool_Status.ok
+	header := tui.format_tool_header_alloc(app.allocator, app.theme, tool_display_name(app.current_tool_name), app.current_tool_command, cols, status)
+	_ = tui.conv_update_tool_header(&app.view, app.current_tool_id, header)
 	delete(header, app.allocator)
 
 	body := ev.name == "bash" ? bash_result_body(ev.text) : ev.text
 	if len(body) > 0 {
 		if looks_like_unified_diff(body) {
-			conv_append_tool_diff(&app.view, body, app.current_tool_id)
+			tui.conv_append_tool_diff(&app.view, body, app.current_tool_id)
 		} else {
-			conv_append_tool_body(&app.view, body, app.current_tool_id)
+			tui.conv_append_tool_body(&app.view, body, app.current_tool_id)
 		}
 	} else {
-		conv_append_tool_body(&app.view, "", app.current_tool_id)
+		tui.conv_append_tool_body(&app.view, "", app.current_tool_id)
 	}
 	duration_ms: u64 = 0
-	now := now_ms()
+	now := tui.now_ms()
 	if now > app.current_tool_start_ms {
 		duration_ms = u64(now - app.current_tool_start_ms)
 	}
 	endline: string
 	if is_error {
-		endline = format_tool_end_error_alloc(app.allocator, app.theme, summary, duration_ms)
+		endline = tui.format_tool_end_error_alloc(app.allocator, app.theme, summary, duration_ms)
 	} else {
-		endline = format_tool_end_ok_alloc(app.allocator, app.theme, summary, duration_ms)
+		endline = tui.format_tool_end_ok_alloc(app.allocator, app.theme, summary, duration_ms)
 	}
-	conv_append_tool_text(&app.view, endline, app.current_tool_id)
+	tui.conv_append_tool_text(&app.view, endline, app.current_tool_id)
 	delete(endline, app.allocator)
 	delete(summary, app.allocator)
 	app_set_loader_phase(app, .streaming, "")
@@ -423,8 +450,8 @@ app_append_plain :: proc(app: ^App, text: string) {
 	if len(trimmed) == 0 {
 		return
 	}
-	conv_append_text(&app.view, trimmed)
-	conv_append_text(&app.view, "\n")
+	tui.conv_append_text(&app.view, trimmed)
+	tui.conv_append_text(&app.view, "\n")
 	app.dirty = true
 }
 
@@ -438,25 +465,25 @@ app_append_assistant_markdown :: proc(app: ^App, text: string) {
 	if len(strings.trim_space(text)) == 0 {
 		return
 	}
-	width := max(1, term_size().col - 1)
-	rendered := markdown_render_alloc(app.allocator, app.theme, text, width, false)
+	width := max(1, tui.term_size().col - 1)
+	rendered := tui.markdown_render_alloc(app.allocator, app.theme, text, width, false)
 	if len(rendered) > 0 {
-		conv_append_text(&app.view, rendered)
-		conv_append_text(&app.view, "\n")
+		tui.conv_append_text(&app.view, rendered)
+		tui.conv_append_text(&app.view, "\n")
 	}
 	delete(rendered, app.allocator)
 	app.dirty = true
 }
 
 app_start_turn :: proc(app: ^App, req: Turn_Request) {
-	conv_follow_latest(&app.view)
-	conv_append_user_message(&app.view, req.display)
-	conv_append_text(&app.view, "\n")
+	tui.conv_follow_latest(&app.view)
+	tui.conv_append_user_message(&app.view, req.display)
+	tui.conv_append_text(&app.view, "\n")
 	app.turn_active = true
-	app.turn_started_ms = now_ms()
+	app.turn_started_ms = tui.now_ms()
 	app.next_loader_frame_ms = 0
-	app.loader = Loader{}
-	loader_set_phase(&app.loader, .thinking, "", 0)
+	app.loader = tui.Loader{}
+	app_set_loader_phase(app, .thinking, "")
 	app_clear_current_tool(app)
 	job := new(Turn_Job, app.allocator)
 	job^ = Turn_Job{app = app, message = req.message}
@@ -505,13 +532,13 @@ app_append_banner :: proc(app: ^App, resumed: bool) {
 	delete(third_line, app.allocator)
 	app_append_plain(app, "Type /quit to exit, /status for counters, /help for commands.")
 	app_append_plain(app, strings.trim_right(skills_banner(omf.agent_workdir(app.agent)), "\n"))
-	conv_append_text(&app.view, "\n")
+	tui.conv_append_text(&app.view, "\n")
 }
 
 // --- 输入提交和命令 ---
 
 app_submit_prompt :: proc(app: ^App) {
-	text := strings.trim(editor_text(&app.editor), " \t\r\n")
+	text := strings.trim(tui.editor_text(&app.editor), " \t\r\n")
 	if len(text) == 0 {
 		return
 	}
@@ -519,31 +546,31 @@ app_submit_prompt :: proc(app: ^App) {
 		switch text {
 		case "/quit", "/exit", "/q":
 			app.quit = true
-			editor_clear(&app.editor)
-			autocomplete_clear(&app.editor.completion)
+			tui.editor_clear(&app.editor)
+			tui.autocomplete_clear(&app.editor.completion)
 			app.dirty = true
 			return
 		case "/help":
 			app.dialog = Dialog_Kind.help
 			app.dialog_scroll = 0
-			editor_clear(&app.editor)
-			autocomplete_clear(&app.editor.completion)
+			tui.editor_clear(&app.editor)
+			tui.autocomplete_clear(&app.editor.completion)
 			app.dirty = true
 			return
 		case "/status":
 			app_append_plain(app, omf.status_line(app.agent))
-			editor_clear(&app.editor)
-			autocomplete_clear(&app.editor.completion)
+			tui.editor_clear(&app.editor)
+			tui.autocomplete_clear(&app.editor.completion)
 			return
 		case "/transcript":
 			app_append_plain(app, omf.transcript_path(app.agent))
-			editor_clear(&app.editor)
-			autocomplete_clear(&app.editor.completion)
+			tui.editor_clear(&app.editor)
+			tui.autocomplete_clear(&app.editor.completion)
 			return
 		case "/skills":
 			app_append_plain(app, strings.trim_right(describe_skills(omf.agent_workdir(app.agent)), "\n"))
-			editor_clear(&app.editor)
-			autocomplete_clear(&app.editor.completion)
+			tui.editor_clear(&app.editor)
+			tui.autocomplete_clear(&app.editor.completion)
 			return
 		}
 	}
@@ -553,9 +580,9 @@ app_submit_prompt :: proc(app: ^App) {
 		delete(message, app.allocator)
 		message = expanded
 	}
-	editor_history_push(&app.editor, display)
-	editor_clear(&app.editor)
-	autocomplete_clear(&app.editor.completion)
+	tui.editor_history_push(&app.editor, display)
+	tui.editor_clear(&app.editor)
+	tui.autocomplete_clear(&app.editor.completion)
 
 	if app.turn_active {
 		append(&app.queued, Turn_Request{display = display, message = message})
@@ -568,7 +595,7 @@ app_submit_prompt :: proc(app: ^App) {
 // --- 键盘/鼠标事件分发 ---
 
 prompt_history_idle :: proc(app: ^App) -> bool {
-	if len(editor_text(&app.editor)) != 0 {
+	if len(tui.editor_text(&app.editor)) != 0 {
 		return false
 	}
 	if _, has_hist := app.editor.history_idx.?; has_hist {
@@ -593,7 +620,7 @@ app_process_decoder_events :: proc(app: ^App) {
 		case .unsupported:
 		}
 	}
-	input_events_free(&app.decoder)
+	tui.input_events_free(&app.decoder)
 }
 
 app_handle_paste :: proc(app: ^App, text: string) {
@@ -604,19 +631,19 @@ app_handle_paste :: proc(app: ^App, text: string) {
 		return
 	}
 	if app.search_active {
-		if search_push_slice(&app.search, text) {
-			search_refresh(&app.search, &app.view)
+		if tui.search_push_slice(&app.search, text) {
+			tui.search_refresh(&app.search, &app.view)
 		}
 		app.dirty = true
 		return
 	}
-	if !editor_insert(&app.editor, text) {
+	if !tui.editor_insert(&app.editor, text) {
 		app_append_plain(app, "[harness] prompt exceeds 64 KiB; paste was truncated")
 	}
 	app.dirty = true
 }
 
-app_handle_key :: proc(app: ^App, key: Input_Key) {
+app_handle_key :: proc(app: ^App, key: tui.Input_Key) {
 	ctrl := .ctrl in key.mods
 	alt := .alt in key.mods
 	shift := .shift in key.mods
@@ -636,63 +663,63 @@ app_handle_key :: proc(app: ^App, key: Input_Key) {
 			app_interrupt_or_clear(app)
 			return
 		case 'd':
-			if len(editor_text(&app.editor)) == 0 {
+			if len(tui.editor_text(&app.editor)) == 0 {
 				app.quit = true
 				app.dirty = true
 				return
 			}
-			editor_delete(&app.editor)
+			tui.editor_delete(&app.editor)
 			app.dirty = true
 			return
 		case 'a':
-			editor_move_home(&app.editor)
+			tui.editor_move_home(&app.editor)
 		case 'e':
-			editor_move_end(&app.editor)
+			tui.editor_move_end(&app.editor)
 		case 'b':
-			editor_move_left(&app.editor)
+			tui.editor_move_left(&app.editor)
 		case 'f':
-			if len(editor_text(&app.editor)) == 0 {
-				search_begin(&app.search, &app.view)
+			if len(tui.editor_text(&app.editor)) == 0 {
+				tui.search_begin(&app.search, &app.view)
 				app.search_active = true
-				autocomplete_clear(&app.editor.completion)
+				tui.autocomplete_clear(&app.editor.completion)
 			} else {
-				editor_move_right(&app.editor)
+				tui.editor_move_right(&app.editor)
 			}
 		case 'x':
-			if sel, ok := editor_selected_text(&app.editor); ok {
-				if write_osc52_clipboard(sel) {
-					conv_show_notice(&app.view, "Cut", now_ms())
+			if sel, ok := tui.editor_selected_text(&app.editor); ok {
+				if tui.write_osc52_clipboard(sel) {
+					tui.conv_show_notice(&app.view, "Cut", tui.now_ms())
 				}
-				editor_delete_selection(&app.editor)
+				tui.editor_delete_selection(&app.editor)
 			}
 		case 'l':
-			renderer_invalidate(&app.painter)
+			tui.renderer_invalidate(&app.painter)
 		case 'o':
-			conv_set_tools_expanded(&app.view, !app.view.tools_expanded)
+			tui.conv_set_tools_expanded(&app.view, !app.view.tools_expanded)
 		case 'p':
-			editor_refresh_completion(&app.editor, app.completion_ctx)
-			if autocomplete_is_open(&app.editor.completion) {
-				autocomplete_move_up(&app.editor.completion)
+			tui.editor_refresh_completion(&app.editor, app.completion_ctx)
+			if tui.autocomplete_is_open(&app.editor.completion) {
+				tui.autocomplete_move_up(&app.editor.completion)
 			} else if prompt_history_idle(app) {
-				conv_jump_to_previous_user_message(&app.view)
+				tui.conv_jump_to_previous_user_message(&app.view)
 			} else {
-				editor_move_up(&app.editor, max(1, term_size().col - 1))
+				tui.editor_move_up(&app.editor, max(1, tui.term_size().col - 1))
 			}
 		case 'n':
-			editor_refresh_completion(&app.editor, app.completion_ctx)
-			if autocomplete_is_open(&app.editor.completion) {
-				autocomplete_move_down(&app.editor.completion)
+			tui.editor_refresh_completion(&app.editor, app.completion_ctx)
+			if tui.autocomplete_is_open(&app.editor.completion) {
+				tui.autocomplete_move_down(&app.editor.completion)
 			} else if prompt_history_idle(app) {
-				conv_jump_to_next_user_message(&app.view)
+				tui.conv_jump_to_next_user_message(&app.view)
 			} else {
-				editor_move_down(&app.editor, max(1, term_size().col - 1))
+				tui.editor_move_down(&app.editor, max(1, tui.term_size().col - 1))
 			}
 		case 'u':
-			editor_kill_to_line_start(&app.editor)
+			tui.editor_kill_to_line_start(&app.editor)
 		case 'k':
-			editor_kill_to_line_end(&app.editor)
+			tui.editor_kill_to_line_end(&app.editor)
 		case 'w':
-			editor_kill_word_back(&app.editor)
+			tui.editor_kill_word_back(&app.editor)
 		case:
 			return
 		}
@@ -703,10 +730,10 @@ app_handle_key :: proc(app: ^App, key: Input_Key) {
 	if key.kind == .rune && alt {
 		switch key.r {
 		case 'b':
-			editor_move_word_left(&app.editor)
+			tui.editor_move_word_left(&app.editor)
 			app.dirty = true
 		case 'f':
-			editor_move_word_right(&app.editor)
+			tui.editor_move_word_right(&app.editor)
 			app.dirty = true
 		}
 		return
@@ -717,7 +744,7 @@ app_handle_key :: proc(app: ^App, key: Input_Key) {
 		if ctrl || alt {
 			return
 		}
-		if !editor_insert_rune(&app.editor, key.r) {
+		if !tui.editor_insert_rune(&app.editor, key.r) {
 			return
 		}
 		app.dirty = true
@@ -725,97 +752,97 @@ app_handle_key :: proc(app: ^App, key: Input_Key) {
 		if shift {
 			return
 		}
-		if editor_complete_with_tab(&app.editor, app.completion_ctx) {
+		if tui.editor_complete_with_tab(&app.editor, app.completion_ctx) {
 			app.dirty = true
 		}
 	case .enter:
 		if shift || alt {
-			editor_insert_newline(&app.editor)
+			tui.editor_insert_newline(&app.editor)
 			app.dirty = true
 			return
 		}
-		editor_refresh_completion(&app.editor, app.completion_ctx)
-		if editor_complete_with_enter(&app.editor, app.completion_ctx) {
+		tui.editor_refresh_completion(&app.editor, app.completion_ctx)
+		if tui.editor_complete_with_enter(&app.editor, app.completion_ctx) {
 			app.dirty = true
 			return
 		}
-		if editor_has_trailing_continuation(&app.editor) {
-			editor_backspace(&app.editor)
-			editor_insert_newline(&app.editor)
+		if tui.editor_has_trailing_continuation(&app.editor) {
+			tui.editor_backspace(&app.editor)
+			tui.editor_insert_newline(&app.editor)
 			app.dirty = true
 			return
 		}
 		app_submit_prompt(app)
 	case .backspace:
-		editor_backspace(&app.editor)
+		tui.editor_backspace(&app.editor)
 		app.dirty = true
 	case .delete:
-		editor_delete(&app.editor)
+		tui.editor_delete(&app.editor)
 		app.dirty = true
 	case .left:
 		if ctrl || alt {
-			editor_move_word_left(&app.editor)
+			tui.editor_move_word_left(&app.editor)
 		} else {
-			editor_move_left(&app.editor)
+			tui.editor_move_left(&app.editor)
 		}
 		app.dirty = true
 	case .right:
 		if ctrl || alt {
-			editor_move_word_right(&app.editor)
+			tui.editor_move_word_right(&app.editor)
 		} else {
-			editor_move_right(&app.editor)
+			tui.editor_move_right(&app.editor)
 		}
 		app.dirty = true
 	case .up:
 		if alt {
 			if prompt_history_idle(app) {
-				conv_jump_to_previous_user_message(&app.view)
+				tui.conv_jump_to_previous_user_message(&app.view)
 			} else {
-				editor_move_up(&app.editor, max(1, term_size().col - 1))
+				tui.editor_move_up(&app.editor, max(1, tui.term_size().col - 1))
 			}
 		} else {
-			editor_refresh_completion(&app.editor, app.completion_ctx)
-			if autocomplete_is_open(&app.editor.completion) {
-				autocomplete_move_up(&app.editor.completion)
+			tui.editor_refresh_completion(&app.editor, app.completion_ctx)
+			if tui.autocomplete_is_open(&app.editor.completion) {
+				tui.autocomplete_move_up(&app.editor.completion)
 			} else {
-				editor_move_up(&app.editor, max(1, term_size().col - 1))
+				tui.editor_move_up(&app.editor, max(1, tui.term_size().col - 1))
 			}
 		}
 		app.dirty = true
 	case .down:
 		if alt {
 			if prompt_history_idle(app) {
-				conv_jump_to_next_user_message(&app.view)
+				tui.conv_jump_to_next_user_message(&app.view)
 			} else {
-				editor_move_down(&app.editor, max(1, term_size().col - 1))
+				tui.editor_move_down(&app.editor, max(1, tui.term_size().col - 1))
 			}
 		} else {
-			editor_refresh_completion(&app.editor, app.completion_ctx)
-			if autocomplete_is_open(&app.editor.completion) {
-				autocomplete_move_down(&app.editor.completion)
+			tui.editor_refresh_completion(&app.editor, app.completion_ctx)
+			if tui.autocomplete_is_open(&app.editor.completion) {
+				tui.autocomplete_move_down(&app.editor.completion)
 			} else {
-				editor_move_down(&app.editor, max(1, term_size().col - 1))
+				tui.editor_move_down(&app.editor, max(1, tui.term_size().col - 1))
 			}
 		}
 		app.dirty = true
 	case .home:
-		editor_move_home(&app.editor)
+		tui.editor_move_home(&app.editor)
 		app.dirty = true
 	case .end:
-		editor_move_end(&app.editor)
+		tui.editor_move_end(&app.editor)
 		app.dirty = true
 	case .page_up:
-		conv_scroll_up(&app.view, max(1, app.view.body_height - 1))
+		tui.conv_scroll_up(&app.view, max(1, app.view.body_height - 1))
 		app.dirty = true
 	case .page_down:
-		conv_scroll_down(&app.view, max(1, app.view.body_height - 1))
+		tui.conv_scroll_down(&app.view, max(1, app.view.body_height - 1))
 		app.dirty = true
 	case .escape:
-		editor_refresh_completion(&app.editor, app.completion_ctx)
-		if autocomplete_is_open(&app.editor.completion) {
-			autocomplete_dismiss(&app.editor.completion)
-		} else if _, _, has_sel := editor_selected_range(&app.editor); has_sel {
-			editor_clear_selection(&app.editor)
+		tui.editor_refresh_completion(&app.editor, app.completion_ctx)
+		if tui.autocomplete_is_open(&app.editor.completion) {
+			tui.autocomplete_dismiss(&app.editor.completion)
+		} else if _, _, has_sel := tui.editor_selected_range(&app.editor); has_sel {
+			tui.editor_clear_selection(&app.editor)
 		}
 		app.dirty = true
 	case .insert, .ignore:
@@ -823,11 +850,11 @@ app_handle_key :: proc(app: ^App, key: Input_Key) {
 }
 
 app_interrupt_or_clear :: proc(app: ^App) {
-	if sel, ok := editor_selected_text(&app.editor); ok {
-		if write_osc52_clipboard(sel) {
-			conv_show_copied_notice(&app.view, now_ms())
+	if sel, ok := tui.editor_selected_text(&app.editor); ok {
+		if tui.write_osc52_clipboard(sel) {
+			tui.conv_show_copied_notice(&app.view, tui.now_ms())
 		}
-		editor_clear_selection(&app.editor)
+		tui.editor_clear_selection(&app.editor)
 		app.dirty = true
 		return
 	}
@@ -836,19 +863,19 @@ app_interrupt_or_clear :: proc(app: ^App) {
 		app.dirty = true
 		return
 	}
-	if len(editor_text(&app.editor)) > 0 {
-		editor_clear(&app.editor)
-		autocomplete_clear(&app.editor.completion)
+	if len(tui.editor_text(&app.editor)) > 0 {
+		tui.editor_clear(&app.editor)
+		tui.autocomplete_clear(&app.editor.completion)
 		app.dirty = true
 	}
 }
 
-app_handle_search_key :: proc(app: ^App, key: Input_Key) {
+app_handle_search_key :: proc(app: ^App, key: tui.Input_Key) {
 	ctrl := .ctrl in key.mods
 	alt := .alt in key.mods
 	if (key.kind == .rune && key.r == 'c' && ctrl) || key.kind == .escape {
-		search_restore_page(&app.search, &app.view)
-		search_clear(&app.search)
+		tui.search_restore_page(&app.search, &app.view)
+		tui.search_clear(&app.search)
 		app.search_active = false
 		app.view.mouse_gesture = nil
 		app.dirty = true
@@ -856,37 +883,37 @@ app_handle_search_key :: proc(app: ^App, key: Input_Key) {
 	}
 	#partial switch key.kind {
 	case .enter:
-		if search_count(&app.search) == 0 {
-			search_restore_page(&app.search, &app.view)
+		if tui.search_count(&app.search) == 0 {
+			tui.search_restore_page(&app.search, &app.view)
 		}
 		app.search_active = false
 		app.dirty = true
 	case .backspace:
-		if search_pop_byte(&app.search) {
-			search_refresh(&app.search, &app.view)
+		if tui.search_pop_byte(&app.search) {
+			tui.search_refresh(&app.search, &app.view)
 		}
 		app.dirty = true
 	case .delete:
-		if search_pop_byte(&app.search) {
-			search_refresh(&app.search, &app.view)
+		if tui.search_pop_byte(&app.search) {
+			tui.search_refresh(&app.search, &app.view)
 		}
 		app.dirty = true
 	case .up:
-		search_step(&app.search, &app.view, false)
+		tui.search_step(&app.search, &app.view, false)
 		app.dirty = true
 	case .down:
-		search_step(&app.search, &app.view, true)
+		tui.search_step(&app.search, &app.view, true)
 		app.dirty = true
 	case .page_up:
-		conv_scroll_up(&app.view, max(1, app.view.body_height - 1))
+		tui.conv_scroll_up(&app.view, max(1, app.view.body_height - 1))
 		app.dirty = true
 	case .page_down:
-		conv_scroll_down(&app.view, max(1, app.view.body_height - 1))
+		tui.conv_scroll_down(&app.view, max(1, app.view.body_height - 1))
 		app.dirty = true
 	case .rune:
 		if ctrl {
 			if key.r == 'u' {
-				search_clear(&app.search)
+				tui.search_clear(&app.search)
 				app.dirty = true
 			}
 			return
@@ -894,19 +921,19 @@ app_handle_search_key :: proc(app: ^App, key: Input_Key) {
 		if alt {
 			return
 		}
-		buf, size := encode_rune_temp(key.r)
-		if search_push_slice(&app.search, string(buf[:size])) {
-			search_refresh(&app.search, &app.view)
+		buf, size := tui.encode_rune_temp(key.r)
+		if tui.search_push_slice(&app.search, string(buf[:size])) {
+			tui.search_refresh(&app.search, &app.view)
 		}
 		app.dirty = true
 	case:
 	}
 }
 
-app_handle_dialog_key :: proc(app: ^App, key: Input_Key) {
+app_handle_dialog_key :: proc(app: ^App, key: tui.Input_Key) {
 	ctrl := .ctrl in key.mods
-	total := len(DIALOG_HELP_LINES)
-	rows := term_size().row
+	total := len(HELP_LINES)
+	rows := tui.term_size().row
 	page_size := max(1, rows - 12)
 	scroll_key: u8 = 0
 	#partial switch key.kind {
@@ -954,47 +981,47 @@ app_handle_dialog_key :: proc(app: ^App, key: Input_Key) {
 		}
 	}
 	if scroll_key != 0 {
-		app.dialog_scroll = dialog_scroll_offset(app.dialog_scroll, total, page_size, scroll_key)
+		app.dialog_scroll = tui.dialog_scroll_offset(app.dialog_scroll, total, page_size, scroll_key)
 		app.dirty = true
 	}
 }
 
-app_handle_mouse :: proc(app: ^App, event: Mouse_Event) {
+app_handle_mouse :: proc(app: ^App, event: tui.Mouse_Event) {
 	if _, has_dialog := app.dialog.?; has_dialog {
 		return
 	}
 	if app.search_active {
 		return
 	}
-	size := term_size()
-	if place_prompt_cursor(&app.editor, &app.view, size, event) {
+	size := tui.term_size()
+	if tui.place_prompt_cursor(&app.editor, &app.view, size, event) {
 		app.dirty = true
 		return
 	}
-	result := handle_transcript_mouse(&app.view, &app.painter, size, event, context.temp_allocator)
+	result := tui.handle_transcript_mouse(&app.view, &app.painter, size, event, context.temp_allocator)
 	switch result.kind {
 	case .handled:
 		app.dirty = true
 		return
 	case .copy:
-		if write_osc52_clipboard(result.text) {
-			conv_show_copied_notice(&app.view, now_ms())
+		if tui.write_osc52_clipboard(result.text) {
+			tui.conv_show_copied_notice(&app.view, tui.now_ms())
 		}
 		app.dirty = true
 		return
 	case .other:
 	}
-	if navigate_with_mouse(&app.view, event) {
+	if tui.navigate_with_mouse(&app.view, event) {
 		app.dirty = true
 		return
 	}
-	if event.kind == .left && autocomplete_is_open(&app.editor.completion) && app.editor.completion.kind == .command {
+	if event.kind == .left && tui.autocomplete_is_open(&app.editor.completion) && app.editor.completion.kind == .command {
 		if event.row >= app.view.popup_row {
 			index := event.row - app.view.popup_row
 			item_index := app.editor.completion.scroll + index
 			if index >= 0 && index < app.view.popup_rows && item_index >= 0 && item_index < len(app.editor.completion.items) {
 				cand := app.editor.completion.items[item_index]
-				editor_apply_completion(&app.editor, app.completion_ctx, cand)
+				tui.editor_apply_completion(&app.editor, app.completion_ctx, cand)
 				app.dirty = true
 				return
 			}
@@ -1009,12 +1036,12 @@ app_handle_mouse :: proc(app: ^App, event: Mouse_Event) {
 
 app_render :: proc(app: ^App) {
 	a := context.temp_allocator
-	size := term_size()
+	size := tui.term_size()
 	width := max(0, size.col - 1)
-	now := now_ms()
+	now := tui.now_ms()
 
 	if _, has_dialog := app.dialog.?; !has_dialog && !app.search_active {
-		editor_refresh_completion(&app.editor, app.completion_ctx)
+		tui.editor_refresh_completion(&app.editor, app.completion_ctx)
 	}
 
 	// 对话框
@@ -1023,59 +1050,62 @@ app_render :: proc(app: ^App) {
 	if dk, has_dialog := app.dialog.?; has_dialog {
 		_ = dk
 		page_size := max(1, size.row - 12)
-		total := len(DIALOG_HELP_LINES)
-		r := dialog_visible_range(total, page_size, app.dialog_scroll)
+		total := len(HELP_LINES)
+		r := tui.dialog_visible_range(total, page_size, app.dialog_scroll)
 		app.dialog_scroll = r.start
 		title := "Help"
 		if r.end - r.start < total {
 			paged_title = fmt.aprintf("Help ({}-{}/{})", r.start + 1, r.end, total, allocator = a)
 			title = paged_title
 		}
-		spec := Dialog_Spec{title = title, lines = DIALOG_HELP_LINES[r.start:r.end], hint = DIALOG_HINT}
-		dialog_lines = dialog_render_lines(a, app.theme, spec, size.col)
+		spec := tui.Dialog_Spec{title = title, lines = HELP_LINES[r.start:r.end], hint = tui.DIALOG_HINT}
+		dialog_lines = tui.dialog_render_lines(a, app.theme, spec, size.col)
 	}
 	// 补全弹窗
 	popup_lines: []string
-	if _, has_dialog := app.dialog.?; !has_dialog && !app.search_active && autocomplete_is_open(&app.editor.completion) {
-		popup_lines = autocomplete_render_lines(&app.editor.completion, a, app.theme, size.col)
+	if _, has_dialog := app.dialog.?; !has_dialog && !app.search_active && tui.autocomplete_is_open(&app.editor.completion) {
+		popup_lines = tui.autocomplete_render_lines(&app.editor.completion, a, app.theme, size.col)
 	}
 	// 加载动画
 	loader_line := ""
 	activity := app.loader
 	activity.elapsed_ms = app_loader_elapsed(app)
 	if app.turn_active {
-		loader_line = loader_render_line_alloc(&activity, a, app.theme, width)
+		loader_line = tui.loader_render_line_alloc(&activity, a, app.theme, width)
 	}
 	// 搜索栏
 	search_line: Maybe(string) = nil
 	search_query: Maybe(string) = nil
 	if app.search_active {
-		search_line = search_prompt_line_alloc(a, app.theme, &app.search, width)
+		search_line = tui.search_prompt_line_alloc(a, app.theme, &app.search, width)
 		if len(app.search.query) > 0 {
 			search_query = string(app.search.query[:])
 		}
 	}
 	// 页脚
-	info := Footer_Info{
-		model = omf.agent_model(app.agent),
-		cwd = omf.agent_workdir(app.agent),
-		session = filepath.base(omf.agent_home(app.agent)),
+	info := tui.Footer_Info{
+		location = omf.agent_workdir(app.agent),
+		title = omf.agent_model(app.agent),
+		subtitle = filepath.base(omf.agent_home(app.agent)),
+		heading = fmt.aprintf("model {}", omf.agent_model(app.agent), allocator = a),
+		idle_status = "Ctrl-O fold",
+		hint = "Ctrl-F search · /help",
 		expanded = app.view.tools_expanded,
 		queued_count = len(app.queued),
 		responsive_min_cols = 46,
 	}
-	footer := footer_render_lines(a, app.theme, info, width)
+	footer := tui.footer_render_lines(a, app.theme, info, width)
 
 	// 排队中的消息预览
-	queued_previews: []Pending_Preview
+	queued_previews: []tui.Pending_Preview
 	if len(app.queued) > 0 {
-		previews := make([]Pending_Preview, len(app.queued), a)
+		previews := make([]tui.Pending_Preview, len(app.queued), a)
 		for req, index in app.queued {
-			previews[index] = Pending_Preview{key = index, text = req.display, number = index + 1}
+			previews[index] = tui.Pending_Preview{key = index, text = req.display, number = index + 1}
 		}
 		queued_previews = previews
 	}
-	render_fullscreen_conversation(
+	tui.render_fullscreen_conversation(
 		app.allocator,
 		&app.painter,
 		&app.view,
@@ -1096,7 +1126,7 @@ app_render :: proc(app: ^App) {
 // --- 主入口 ---
 
 app_wait_timeout :: proc(app: ^App) -> int {
-	if decoder_incomplete(&app.decoder) {
+	if tui.decoder_incomplete(&app.decoder) {
 		return 20
 	}
 	if app.turn_active {
@@ -1111,16 +1141,16 @@ app_run :: proc(agent: ^omf.Agent) -> int {
 		return 1
 	}
 	resumed := omf.start(agent)
-	raw, raw_ok := enter_raw_mode()
+	raw, raw_ok := tui.enter_raw_mode()
 	if !raw_ok {
 		omf.warn("[omf] cannot switch the terminal to raw mode")
 		return 1
 	}
-	defer leave_raw_mode(&raw)
+	defer tui.leave_raw_mode(&raw)
 
-	write_stdout("\x1b[?1049h\x1b[?2004h" + ENHANCED_KEYS_ENABLE + MOUSE_ENABLE)
+	tui.write_stdout("\x1b[?1049h\x1b[?2004h" + tui.ENHANCED_KEYS_ENABLE + tui.MOUSE_ENABLE)
 	defer {
-		write_stdout(MOUSE_DISABLE + ENHANCED_KEYS_DISABLE + "\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l")
+		tui.write_stdout(tui.MOUSE_DISABLE + tui.ENHANCED_KEYS_DISABLE + "\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l")
 	}
 
 	app := new(App)
@@ -1142,7 +1172,7 @@ app_run :: proc(agent: ^omf.Agent) -> int {
 
 	buf: [4096]u8
 	for !app.quit {
-		now := now_ms()
+		now := tui.now_ms()
 		app_pump_events(app)
 
 		if intrinsics.atomic_load(&sigint_flag) != 0 {
@@ -1154,16 +1184,16 @@ app_run :: proc(agent: ^omf.Agent) -> int {
 			}
 		}
 
-		size := term_size()
+		size := tui.term_size()
 		if size != app.last_size {
 			app.last_size = size
 			app.dirty = true
 		}
-		if conv_expire_copied_notice(&app.view, now) {
+		if tui.conv_expire_copied_notice(&app.view, now) {
 			app.dirty = true
 		}
 		if _, has_gesture := app.view.mouse_gesture.?; has_gesture {
-			if conv_scroll_selection(&app.view, now) {
+			if tui.conv_scroll_selection(&app.view, now) {
 				app.dirty = true
 			}
 		}
@@ -1172,7 +1202,7 @@ app_run :: proc(agent: ^omf.Agent) -> int {
 			app_render(app)
 			app.dirty = false
 			if app.turn_active {
-				app.next_loader_frame_ms = now_ms() + LOADER_FRAME_MS
+				app.next_loader_frame_ms = tui.now_ms() + tui.LOADER_FRAME_MS
 			} else {
 				app.next_loader_frame_ms = 0
 			}
@@ -1180,16 +1210,16 @@ app_run :: proc(agent: ^omf.Agent) -> int {
 		mem.dynamic_arena_reset(&app.frame_arena)
 
 		timeout := app_wait_timeout(app)
-		n, timed_out, eof := read_input_timeout(buf[:], timeout)
+		n, timed_out, eof := tui.read_input_timeout(buf[:], timeout)
 		if eof {
 			app.quit = true
 			break
 		}
 		if n > 0 {
-			decoder_feed_bytes(&app.decoder, buf[:n])
+			tui.decoder_feed_bytes(&app.decoder, buf[:n])
 			app_process_decoder_events(app)
-		} else if timed_out && decoder_incomplete(&app.decoder) {
-			decoder_timeout(&app.decoder)
+		} else if timed_out && tui.decoder_incomplete(&app.decoder) {
+			tui.decoder_timeout(&app.decoder)
 			app_process_decoder_events(app)
 		}
 		mem.dynamic_arena_reset(&app.frame_arena)

@@ -2,7 +2,6 @@
 // SDK 只提供 agent loop、session、skill；这里负责终端与命令行。
 package omf_tui
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:os"
@@ -19,19 +18,7 @@ HELP :: `commands:
   /transcript      show the transcript file path
   /help            show this help`
 
-// --- 中断 ---
-
-// active_agent 是当前会话；Ctrl-C 的处理程序从别的线程读它并置中断标志。
-active_agent: ^omf.Agent
-sigint_flag: u32
-
-on_sigint :: proc "contextless" (_: i32) {
-	intrinsics.atomic_store(&sigint_flag, 1)
-	agent := intrinsics.atomic_load(&active_agent)
-	if agent != nil {
-		omf.agent_request_interrupt(agent)
-	}
-}
+// --- 崩溃诊断 ---
 
 // last_error_path 是崩溃时写诊断的位置；知道会话目录后就设上。
 last_error_path: string
@@ -262,8 +249,8 @@ run :: proc(argv: []string) -> int {
 	last_error_path = omf.session_error_path(dir)
 	agent := new(omf.Agent)
 	agent^ = omf.agent_new(dir, !has_task)
-	intrinsics.atomic_store(&active_agent, agent)
-	defer intrinsics.atomic_store(&active_agent, nil)
+	set_active_agent(agent)
+	defer set_active_agent(nil)
 	if has_task {
 		task_text := strings.concatenate({task, "\n"})
 		if !omf.session_write_task(dir, task_text) {

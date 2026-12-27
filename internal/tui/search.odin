@@ -1,5 +1,5 @@
 // 全屏会话记录的字面量搜索：只搜保留在 ring 里的可见行，匹配按逻辑行进行。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:fmt"

@@ -1,5 +1,5 @@
 // 全屏输入区的可视行布局；绘制和鼠标命中测试共用同一套单元格宽度。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:strings"

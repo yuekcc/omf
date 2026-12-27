@@ -1,5 +1,5 @@
 // 全屏鼠标交互：输入区定位/拖选、会话滚动条、文本选择与折叠点击。
-package omf_tui
+package tui
 
 import "base:runtime"
 

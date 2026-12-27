@@ -1,5 +1,5 @@
 // Xterm SGR 鼠标事件与 Kitty / modifyOtherKeys 增强按键解析。
-package omf_tui
+package tui
 
 import "core:strings"
 

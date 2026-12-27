@@ -1,6 +1,6 @@
 // 终端 Markdown 渲染：用 Odin 自带的 vendor:commonmark 解析器，
 // 这里只负责把语法树映射成终端样式、折行、代码高亮和 GFM 管道表格扩展。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:fmt"

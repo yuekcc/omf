@@ -1,5 +1,5 @@
 // UTF-8/CJK 宽度计算、ANSI 裁剪与折行、终端尺寸和原始模式输入。
-package omf_tui
+package tui
 
 import "base:runtime"
 import "core:encoding/base64"
