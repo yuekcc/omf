@@ -2,6 +2,6 @@
 
 set -ex
 
-odin build omf-tui
-odin build omf-acp
+odin build cmd/omf-tui -collection:omf=internal -out:omf-tui.exe
+odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe
 ls -ahl
