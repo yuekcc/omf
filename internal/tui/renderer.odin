@@ -14,20 +14,18 @@ Cursor :: struct {
 }
 
 Fullscreen_Renderer :: struct {
-	allocator:           runtime.Allocator,
-	synchronized_output: bool,
-	rows:                [dynamic]string,
-	painted:             bool,
-	cols:                int,
-	has_cursor:          bool,
-	cursor:              Cursor,
-	dry_run:             bool,
+	allocator:  runtime.Allocator,
+	rows:       [dynamic]string,
+	painted:    bool,
+	cols:       int,
+	has_cursor: bool,
+	cursor:     Cursor,
+	dry_run:    bool,
 }
 
 renderer_init :: proc(allocator := context.allocator) -> Fullscreen_Renderer {
 	return Fullscreen_Renderer{
 		allocator = allocator,
-		synchronized_output = true,
 	}
 }
 
@@ -121,18 +119,11 @@ renderer_render_alloc :: proc(
 		return strings.to_string(out)
 	}
 
-	if r.synchronized_output {
-		strings.write_string(&out, SYNC_BEGIN)
-	}
+	strings.write_string(&out, SYNC_BEGIN)
 	if relayout {
-		strings.write_string(&out, "\x1b[H")
+		strings.write_string(&out, "\x1b[2J\x1b[H")
 		for row, index in frame {
 			paint_row(&out, index, row)
-		}
-		if r.painted && len(r.rows) > len(frame) {
-			strings.write_string(&out, "\x1b[")
-			strings.write_int(&out, len(frame) + 1)
-			strings.write_string(&out, ";1H\x1b[J")
 		}
 	} else {
 		for row, index in frame {
@@ -151,9 +142,7 @@ renderer_render_alloc :: proc(
 	} else {
 		strings.write_string(&out, "\x1b[0m")
 	}
-	if r.synchronized_output {
-		strings.write_string(&out, SYNC_END)
-	}
+	strings.write_string(&out, SYNC_END)
 	renderer_store(r, frame, cursor, cols)
 	return strings.to_string(out)
 }
