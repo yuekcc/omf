@@ -1,18 +1,23 @@
 # omf (Oh-My-Freehand)
 
-一个最小的 coding agent，拆成三个 Odin 包：
+一个最小的 coding agent，拆成四个 Odin 包：`omf`（agent SDK）、`omf-tui`（命令行与交互入口）、`omf-acp`（ACP 适配器）和 `lineedit`（独立的行编辑库）。
 
-- `omf`：agent SDK。实现 agent loop、会话目录、skills、bash 工具和 Responses API 客户端。它不访问终端、不读取命令行参数、不安装信号处理程序。
-- `omf-tui`：命令行与交互入口。负责参数解析、全屏 TUI、headless 运行、终端输出、Ctrl-C 和结果文件。
-- `omf-acp`：ACP（Agent Client Protocol）适配器，让 Zed 等支持 ACP 的编辑器通过 stdio 集成 omf。
-- `lineedit`：独立的行编辑库，仓库里保留但 `omf-tui` 已不再导入；交互模式改用自研的全屏输入区。
+目录结构：
+
+- `cmd/omf-tui/main.odin`、`cmd/omf-acp/main.odin`：可执行入口的壳子，只调用对应包的 `run_cli`。
+- `internal/omf`：agent SDK。实现 agent loop、会话目录、skills、bash 工具和 Responses API 客户端。它不访问终端、不读取命令行参数、不安装信号处理程序。
+- `internal/omf-tui`：命令行与全屏 TUI 实现。负责参数解析、全屏 TUI、headless 运行、终端输出、Ctrl-C 和结果文件。
+- `internal/omf-acp`：ACP（Agent Client Protocol）适配器实现，让 Zed 等支持 ACP 的编辑器通过 stdio 集成 omf。
+- `internal/lineedit`：独立的行编辑库，仓库里保留但 `omf-tui` 已不再导入；交互模式改用自研的全屏输入区。
+
+`internal` 作为 Odin 的 library collection：编译和测试都带 `-collection:omf=internal`，内部导入写成 `import "omf:omf"`、`import omf_tui "omf:omf-tui"`、`import omf_acp "omf:omf-acp"`、`import "omf:lineedit"`。
 
 `omf` 系列只用 Odin 自带库与 vendor 包；模型接口用 OpenAI Responses API，HTTP 请求使用 `vendor:curl`（libcurl），Markdown 解析使用 `vendor:commonmark`（cmark），输入区编辑原语使用 `core:text/edit`，不调用外部 `curl`。
 
 ## 编译与运行
 
 ```bash
-odin build omf-tui -out:omf.exe         # 也可以 -o:speed
+odin build cmd/omf-tui -collection:omf=internal -out:omf.exe         # 也可以 -o:speed
 ./omf.exe                               # 全屏交互模式（需要 TTY）
 ./omf.exe -p "列出当前目录的文件"        # 单次任务，最终回复打到 stdout
 ./omf.exe --sessions                    # 列出会话
@@ -21,7 +26,7 @@ odin build omf-tui -out:omf.exe         # 也可以 -o:speed
 ./omf.exe --resume <会话 id 前缀> -p "继续"
 ./omf.exe --model X --api-base Y --workdir Z -p "..."   # 只对新建会话生效
 
-odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
+odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 ```
 
 默认端点 `http://127.0.0.1:8788/v1`，api_key 默认 `sk-1234`。如果 `api_key_env`（默认 `OPENAI_API_KEY`）指向的环境变量已设置，程序优先使用该环境变量的值。Windows 上命令只在 Git Bash 里执行：按 `OMF_BASH` 环境变量、PATH 上 `git` 所在的 Git 安装目录、`ProgramFiles` / `ProgramFiles(x86)` / `LOCALAPPDATA` 的顺序查找 `bash.exe`，PATH 里的 `bash.exe` 也只在不是 WSL 启动器（`System32`、`WindowsApps`）时才用。找不到 Git Bash 时 bash 工具直接报错，不退回 WSL。其它系统用 PATH 上的 `bash` 或 `sh`。`-p` 的参数或位置参数写 `-` 时，程序从标准输入读取任务。
@@ -60,7 +65,7 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 
 ## 代码地图
 
-### `omf`（SDK）
+### `internal/omf`（SDK）
 
 | 文件 | 作用 |
 | --- | --- |
@@ -76,11 +81,13 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | `home_permissions_*.odin` | 会话根目录只对自己开放（0700） |
 | `tests.odin` | SDK 侧的 `@(test)` 小测试：解析、配对、截断、编辑采纳、会话查找、图片限额 |
 
-### `omf-tui`（CLI / 全屏 TUI）
+### `internal/omf-tui`（CLI / 全屏 TUI，包名 `omf_tui`）
+
+入口壳子 `cmd/omf-tui/main.odin` 只调用 `omf_tui.run_cli`。
 
 | 文件 | 作用 |
 | --- | --- |
-| `main.odin` | 参数解析、会话选择、headless / 交互入口、Ctrl-C 处理、崩溃诊断 |
+| `cli.odin` | `run_cli` 入口：参数解析、会话选择、headless / 交互分发、Ctrl-C 处理、崩溃诊断 |
 | `app.odin` | 交互事件循环、worker 线程、键盘/鼠标/粘贴处理、命令与排队消息 |
 | `fullscreen.odin` | 全屏布局、逐行绘制、置顶用户消息、对话框覆盖层、滚动条和剪贴板提取 |
 | `conversation.odin` | 有界会话记录 ring、工具输出折叠、滚动锚点、消息跳转和搜索命中 |
@@ -98,16 +105,18 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | `signal_posix.odin` | POSIX 上的 Ctrl-C 信号处理程序（`core:sys/posix`） |
 | `tests.odin` | TUI 侧的 `@(test)` 小测试：参数解析、渲染清洗、信号处理、输入、补全、Markdown、会话视图和 headless 续会话 |
 
-### `omf-acp`（ACP 适配器）
+### `internal/omf-acp`（ACP 适配器，包名 `omf_acp`）
+
+入口壳子 `cmd/omf-acp/main.odin` 只调用 `omf_acp.run_cli`。
 
 | 文件 | 作用 |
 | --- | --- |
-| `main.odin` | stdio 上的 JSON-RPC 2.0 循环、`initialize` / `session/new` / `session/prompt` / `session/cancel`、把 SDK 事件翻译成 `session/update` |
+| `acp.odin` | `run_cli` 入口与 stdio 上的 JSON-RPC 2.0 循环、`initialize` / `session/new` / `session/prompt` / `session/cancel`、把 SDK 事件翻译成 `session/update` |
 | `tests.odin` | ACP 侧的 `@(test)` 小测试：prompt 拼接、file URI、初始化结果、停止原因映射 |
 
-### `lineedit`（行编辑器）
+### `internal/lineedit`（行编辑器）
 
-来自 ap 项目的独立行编辑库，接口见 `lineedit/README.md`。它现在不再被 `omf-tui` 导入，保留在仓库里可单独使用和测试。
+来自 ap 项目的独立行编辑库，接口见 `internal/lineedit/README.md`。它现在不再被 `omf-tui` 导入，保留在仓库里可单独使用和测试。
 
 依赖方向是单向的。`omf-tui` 和 `omf-acp` 导入 `omf`；`omf` 不引用它们。`omf` 也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏。会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
 
@@ -124,7 +133,7 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 - `omf.interrupted(&agent)` 在中断后补齐缺失的工具结果。
 - 中断由宿主发起：信号处理程序调用 `omf.agent_request_interrupt(&agent)`，循环检查 `omf.agent_interrupt_pending(&agent)`，下一轮前调用 `omf.agent_clear_interrupt(&agent)`。
 
-`omf` 包没有 `main`。编译检查 SDK 时使用 `odin check omf -vet -no-entry-point`。设置 `context.assertion_failure_proc`、写 `last_error.txt` 和安装 Ctrl-C 处理程序都属于宿主。
+`omf` 包没有 `main`。编译检查 SDK 时使用 `odin check internal/omf -collection:omf=internal -vet -no-entry-point`。设置 `context.assertion_failure_proc`、写 `last_error.txt` 和安装 Ctrl-C 处理程序都属于宿主。
 
 ## ACP（Zed 集成）
 
@@ -217,7 +226,7 @@ ACP 侧的行为：
 - Responses 回复：保留 message 的 `phase`；`input_transformations` 里标为 `removed` 的 reasoning item 从 transcript 中删掉并记入 journal。
 - Windows 文件与终端：原子写改名和读取在文件被其它进程短暂占用时重试；启动时把控制台输入输出代码页设为 UTF-8，避免中文乱码。
 - 崩溃诊断：断言失败或越界访问时，宿主设置的断言处理程序往 `.state/last_error.txt` 写一行诊断。随后程序按默认方式崩溃。
-- 时间：会话 id 和日志时间按本地时区格式化。Windows 上用 `FileTimeToSystemTime` 和 `SystemTimeToTzSpecificLocalTime`，POSIX 上用 `localtime_r`；格式串只支持 `%Y %m %d %H %M %S` 和 `%%`，由 `omf/util.odin` 的 `local_stamp` 拼出来。`meta.json` 的 `t0` 是 Unix 秒。
+- 时间：会话 id 和日志时间按本地时区格式化。Windows 上用 `FileTimeToSystemTime` 和 `SystemTimeToTzSpecificLocalTime`，POSIX 上用 `localtime_r`；格式串只支持 `%Y %m %d %H %M %S` 和 `%%`，由 `internal/omf/util.odin` 的 `local_stamp` 拼出来。`meta.json` 的 `t0` 是 Unix 秒。
 - git 根：向上找 `.git`（worktree 的 `.git` 文件也算），不调用 `git rev-parse`。
 - transcript.json 的键序：Odin 的 map 不保序，写文件时按 key 排序。
 
@@ -236,11 +245,11 @@ ACP 侧的行为：
 ## 测试与检查
 
 ```bash
-odin check omf -vet -no-entry-point
-odin check omf-tui -vet
-odin check omf-acp -vet
-odin test omf -define:ODIN_TEST_TRACK_MEMORY=false
-odin test omf-tui -define:ODIN_TEST_TRACK_MEMORY=false
-odin test omf-acp -define:ODIN_TEST_TRACK_MEMORY=false
-odin test lineedit -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false
+odin check internal/omf -collection:omf=internal -vet -no-entry-point
+odin check cmd/omf-tui -collection:omf=internal -vet
+odin check cmd/omf-acp -collection:omf=internal -vet
+odin test internal/omf -collection:omf=internal -define:ODIN_TEST_TRACK_MEMORY=false
+odin test internal/omf-tui -collection:omf=internal -define:ODIN_TEST_TRACK_MEMORY=false
+odin test internal/omf-acp -collection:omf=internal -define:ODIN_TEST_TRACK_MEMORY=false
+odin test internal/lineedit -collection:omf=internal -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false
 ```
