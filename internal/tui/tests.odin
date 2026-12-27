@@ -514,3 +514,49 @@ test_pinned_users_and_user_rows_evict_with_ring :: proc(t: ^testing.T) {
 	row, ok := conv_user_row_before(&view, view.first_id + 2)
 	testing.expect(t, ok && row >= view.first_id)
 }
+
+@(test)
+test_transcript_selection_highlight_and_copy :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	defer free_all(a)
+	view := conv_init(context.allocator)
+	defer conv_destroy(&view)
+	editor: Editor_State
+	editor_init(&editor, context.allocator)
+	defer editor_destroy(&editor)
+	painter := renderer_init(context.allocator)
+	painter.dry_run = true
+	defer renderer_destroy(&painter)
+	th := theme_init(.none)
+	conv_append_text(&view, "hello world this is selectable text\n")
+	conv_flush(&view)
+	conv_append_text(&view, "second line here\n")
+	conv_flush(&view)
+	footer := []string{"", "footer"}
+	render_fullscreen_conversation(context.allocator, &painter, &view, &editor, "", nil, nil, footer, nil, th, nil, nil)
+	size := view.frame_size
+	row := 0
+	for maybe_hit, index in view.hit_rows {
+		if hit, ok := maybe_hit.?; ok && hit.selectable && hit.width > 0 && hit.visual == 1 {
+			row = index + 1
+			break
+		}
+	}
+	testing.expect(t, row > 0)
+	press := handle_transcript_mouse(&view, &painter, size, Mouse_Event{row = row, col = 3, kind = .left}, a)
+	testing.expect_value(t, press.kind, Transcript_Mouse_Kind.handled)
+	render_fullscreen_conversation(context.allocator, &painter, &view, &editor, "", nil, nil, footer, nil, th, nil, nil)
+	motion := handle_transcript_mouse(&view, &painter, size, Mouse_Event{row = row, col = 10, kind = .left_motion}, a)
+	testing.expect_value(t, motion.kind, Transcript_Mouse_Kind.handled)
+	render_fullscreen_conversation(context.allocator, &painter, &view, &editor, "", nil, nil, footer, nil, th, nil, nil)
+	highlighted := false
+	for painted in painter.rows {
+		if strings.contains(painted, "\x1b[7mllo worl\x1b[27m") {
+			highlighted = true
+		}
+	}
+	testing.expect(t, highlighted)
+	release := handle_transcript_mouse(&view, &painter, size, Mouse_Event{row = row, col = 10, kind = .left_release}, a)
+	testing.expect_value(t, release.kind, Transcript_Mouse_Kind.copy)
+	testing.expect_value(t, release.text, "llo worl")
+}

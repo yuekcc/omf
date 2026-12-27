@@ -785,7 +785,7 @@ render_fullscreen_conversation :: proc(
 				if !has_hit {
 					continue
 				}
-				if cols, has_cols := selection_range_columns(sel, row_index + 1, hit); has_cols {
+				if cols, has_cols := selection_range_columns(sel, hit.visual, hit); has_cols {
 					rows_out[row_index] = selection_highlight_alloc(a, rows_out[row_index], cols)
 				}
 			}
