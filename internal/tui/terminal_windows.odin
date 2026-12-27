@@ -179,3 +179,45 @@ read_input_timeout :: proc(buf: []u8, timeout_ms: int) -> (n: int, timed_out: bo
 	}
 	return 0, true, false
 }
+
+write_windows_clipboard :: proc(text: string) -> bool {
+	if len(text) == 0 {
+		return false
+	}
+	wide := windows.utf8_to_utf16_alloc(text, context.temp_allocator)
+	if wide == nil {
+		return false
+	}
+	mem_raw := windows.GlobalAlloc(windows.GMEM_MOVEABLE | windows.GMEM_ZEROINIT, (len(wide) + 1) * size_of(u16))
+	if mem_raw == nil {
+		return false
+	}
+	mem := windows.HGLOBAL(mem_raw)
+	dst := cast([^]u16)windows.GlobalLock(mem)
+	if dst == nil {
+		windows.GlobalFree(mem_raw)
+		return false
+	}
+	copy(dst[:len(wide)], wide)
+	windows.GlobalUnlock(mem)
+	ok := false
+	if windows.OpenClipboard(nil) {
+		if windows.EmptyClipboard() {
+			if windows.SetClipboardData(windows.CF_UNICODETEXT, windows.HANDLE(mem_raw)) != nil {
+				ok = true
+			}
+		}
+		windows.CloseClipboard()
+	}
+	if !ok {
+		windows.GlobalFree(mem_raw)
+	}
+	return ok
+}
+
+// 优先写系统剪贴板，同时发送 OSC 52 供远程终端使用。
+write_clipboard :: proc(text: string) -> bool {
+	native_ok := write_windows_clipboard(text)
+	osc_ok := write_osc52_clipboard(text)
+	return native_ok || osc_ok
+}

@@ -59,3 +59,8 @@ read_input_timeout :: proc(buf: []u8, timeout_ms: int) -> (n: int, timed_out: bo
 	}
 	return got, false, false
 }
+
+// 通过 OSC 52 把文本送到终端剪贴板。
+write_clipboard :: proc(text: string) -> bool {
+	return write_osc52_clipboard(text)
+}

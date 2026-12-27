@@ -687,7 +687,7 @@ app_handle_key :: proc(app: ^App, key: tui.Input_Key) {
 			}
 		case 'x':
 			if sel, ok := tui.editor_selected_text(&app.editor); ok {
-				if tui.write_osc52_clipboard(sel) {
+				if tui.write_clipboard(sel) {
 					tui.conv_show_notice(&app.view, "Cut", tui.now_ms())
 				}
 				tui.editor_delete_selection(&app.editor)
@@ -851,7 +851,7 @@ app_handle_key :: proc(app: ^App, key: tui.Input_Key) {
 
 app_interrupt_or_clear :: proc(app: ^App) {
 	if sel, ok := tui.editor_selected_text(&app.editor); ok {
-		if tui.write_osc52_clipboard(sel) {
+		if tui.write_clipboard(sel) {
 			tui.conv_show_copied_notice(&app.view, tui.now_ms())
 		}
 		tui.editor_clear_selection(&app.editor)
@@ -1004,7 +1004,7 @@ app_handle_mouse :: proc(app: ^App, event: tui.Mouse_Event) {
 		app.dirty = true
 		return
 	case .copy:
-		if tui.write_osc52_clipboard(result.text) {
+		if tui.write_clipboard(result.text) {
 			tui.conv_show_copied_notice(&app.view, tui.now_ms())
 		}
 		app.dirty = true
