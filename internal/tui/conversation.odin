@@ -43,6 +43,8 @@ Conv_Line :: struct {
 	diff_emphasize:  bool,
 	markdown_source: string,
 	row_measure:     Maybe(Row_Measure),
+	wrap_width:      int,
+	wrap_rows:       int,
 }
 
 Pinned_User :: struct {
@@ -118,7 +120,9 @@ Conversation_View :: struct {
 	pinned_header_rows:   int,
 	frame_size:           Size,
 	pinned_users:         [dynamic]Pinned_User,
+	pinned_head:          int,
 	user_rows:            [dynamic]int,
+	user_rows_head:       int,
 	user_nav_row:         Maybe(int),
 	search_hit_row:       Maybe(int),
 	pending:              [dynamic]u8,
@@ -214,11 +218,13 @@ conv_clear :: proc(v: ^Conversation_View) {
 		delete(k, v.allocator)
 	}
 	clear(&v.expanded_tools)
-	for user in v.pinned_users {
-		delete(user.text, v.allocator)
+	for i in v.pinned_head ..< len(v.pinned_users) {
+		delete(v.pinned_users[i].text, v.allocator)
 	}
 	clear(&v.pinned_users)
 	clear(&v.user_rows)
+	v.pinned_head = 0
+	v.user_rows_head = 0
 }
 
 conv_destroy :: proc(v: ^Conversation_View) {
@@ -232,13 +238,6 @@ conv_destroy :: proc(v: ^Conversation_View) {
 	delete(v.expanded_tools)
 	prompt_frame_destroy(&v.prompt_frame)
 	v^ = {}
-}
-
-conv_set_max_lines :: proc(v: ^Conversation_View, cap_raw: int) {
-	clamped := max(1024, min(cap_raw, 262_144))
-	if len(v.lines) == 0 {
-		v.max_lines_cap = clamped
-	}
 }
 
 conv_line_slot :: proc(v: ^Conversation_View, id: int) -> int {
@@ -322,6 +321,28 @@ conv_record_pinned_user :: proc(v: ^Conversation_View, text: string, row: int) {
 	append(&v.pinned_users, Pinned_User{text = preview, row = row})
 }
 
+conv_drop_expired_user_entries :: proc(v: ^Conversation_View) {
+	for v.pinned_head < len(v.pinned_users) && v.pinned_users[v.pinned_head].row < v.first_id {
+		delete(v.pinned_users[v.pinned_head].text, v.allocator)
+		v.pinned_head += 1
+	}
+	if v.pinned_head > 64 && v.pinned_head * 2 >= len(v.pinned_users) {
+		live := len(v.pinned_users) - v.pinned_head
+		copy(v.pinned_users[:live], v.pinned_users[v.pinned_head:])
+		resize(&v.pinned_users, live)
+		v.pinned_head = 0
+	}
+	for v.user_rows_head < len(v.user_rows) && v.user_rows[v.user_rows_head] < v.first_id {
+		v.user_rows_head += 1
+	}
+	if v.user_rows_head > 64 && v.user_rows_head * 2 >= len(v.user_rows) {
+		live := len(v.user_rows) - v.user_rows_head
+		copy(v.user_rows[:live], v.user_rows[v.user_rows_head:])
+		resize(&v.user_rows, live)
+		v.user_rows_head = 0
+	}
+}
+
 conv_append_line :: proc(v: ^Conversation_View, text: string, tool_id: string, fold: Fold_Row) {
 	owned := strings.clone(text, v.allocator)
 	tool_owned := ""
@@ -335,13 +356,7 @@ conv_append_line :: proc(v: ^Conversation_View, text: string, tool_id: string, f
 		v.lines[v.first] = line
 		v.first = (v.first + 1) % v.max_lines_cap
 		v.first_id += 1
-		for len(v.pinned_users) > 0 && v.pinned_users[0].row < v.first_id {
-			delete(v.pinned_users[0].text, v.allocator)
-			ordered_remove(&v.pinned_users, 0)
-		}
-		for len(v.user_rows) > 0 && v.user_rows[0] < v.first_id {
-			ordered_remove(&v.user_rows, 0)
-		}
+		conv_drop_expired_user_entries(v)
 		if hit, ok := v.search_hit_row.?; ok && hit < v.first_id {
 			v.search_hit_row = nil
 		}
@@ -439,6 +454,8 @@ conv_update_tool_header :: proc(v: ^Conversation_View, id: string, new_text: str
 	delete(v.lines[match_slot].text, v.allocator)
 	v.lines[match_slot].text = owned
 	v.lines[match_slot].row_measure = nil
+	v.lines[match_slot].wrap_width = 0
+	v.lines[match_slot].wrap_rows = 0
 	return true
 }
 
@@ -611,9 +628,14 @@ conv_layout_tools :: proc(v: ^Conversation_View, width: int) {
 				overflow = true
 				continue
 			}
-			wrapped := wrap_ansi_alloc(line.text, conv_tool_body_width(width), v.allocator)
-			row_count := strings.count(wrapped, "\n") + 1
-			delete(wrapped, v.allocator)
+			row_count := line.wrap_rows
+			if line.wrap_width != width {
+				wrapped := wrap_ansi_alloc(line.text, conv_tool_body_width(width), v.allocator)
+				row_count = strings.count(wrapped, "\n") + 1
+				delete(wrapped, v.allocator)
+				line.wrap_width = width
+				line.wrap_rows = row_count
+			}
 			line.compact_rows = min(remaining, row_count)
 			remaining -= line.compact_rows
 			if row_count > line.compact_rows {
@@ -717,11 +739,12 @@ conv_cache_row_height :: proc(v: ^Conversation_View, id: int, width: int, limit:
 conv_pinned_user_for_page :: proc(v: ^Conversation_View) -> (user: Pinned_User, ok: bool) {
 	page_end := conv_page_end(v)
 	// pinned_users 按 row 升序排列。
+	pinned := v.pinned_users[v.pinned_head:]
 	first := 0
-	limit := len(v.pinned_users)
+	limit := len(pinned)
 	for first < limit {
 		mid := first + (limit - first) / 2
-		if v.pinned_users[mid].row < page_end {
+		if pinned[mid].row < page_end {
 			first = mid + 1
 		} else {
 			limit = mid
@@ -730,7 +753,7 @@ conv_pinned_user_for_page :: proc(v: ^Conversation_View) -> (user: Pinned_User, 
 	if first == 0 {
 		return user, false
 	}
-	return v.pinned_users[first - 1], true
+	return pinned[first - 1], true
 }
 
 conv_jump_to_user_row :: proc(v: ^Conversation_View, row: int) {
@@ -747,14 +770,15 @@ conv_jump_to_user_row :: proc(v: ^Conversation_View, row: int) {
 }
 
 conv_user_row_before :: proc(v: ^Conversation_View, before: int) -> (row: int, ok: bool) {
-	if len(v.user_rows) == 0 {
+	rows := v.user_rows[v.user_rows_head:]
+	if len(rows) == 0 {
 		return 0, false
 	}
 	first := 0
-	limit := len(v.user_rows)
+	limit := len(rows)
 	for first < limit {
 		mid := first + (limit - first) / 2
-		if v.user_rows[mid] < before {
+		if rows[mid] < before {
 			first = mid + 1
 		} else {
 			limit = mid
@@ -763,27 +787,28 @@ conv_user_row_before :: proc(v: ^Conversation_View, before: int) -> (row: int, o
 	if first == 0 {
 		return 0, false
 	}
-	return v.user_rows[first - 1], true
+	return rows[first - 1], true
 }
 
 conv_user_row_at_or_after :: proc(v: ^Conversation_View, after: int) -> (row: int, ok: bool) {
-	if len(v.user_rows) == 0 {
+	rows := v.user_rows[v.user_rows_head:]
+	if len(rows) == 0 {
 		return 0, false
 	}
 	first := 0
-	limit := len(v.user_rows)
+	limit := len(rows)
 	for first < limit {
 		mid := first + (limit - first) / 2
-		if v.user_rows[mid] < after {
+		if rows[mid] < after {
 			first = mid + 1
 		} else {
 			limit = mid
 		}
 	}
-	if first >= len(v.user_rows) {
+	if first >= len(rows) {
 		return 0, false
 	}
-	return v.user_rows[first], true
+	return rows[first], true
 }
 
 conv_jump_to_previous_user_message :: proc(v: ^Conversation_View) -> bool {
@@ -803,10 +828,11 @@ conv_jump_to_previous_user_message :: proc(v: ^Conversation_View) -> bool {
 }
 
 conv_jump_to_next_user_message :: proc(v: ^Conversation_View) -> bool {
-	if len(v.user_rows) == 0 {
+	rows := v.user_rows[v.user_rows_head:]
+	if len(rows) == 0 {
 		return false
 	}
-	newest := v.user_rows[len(v.user_rows) - 1]
+	newest := rows[len(rows) - 1]
 	if _, has_anchor := v.anchor.?; !has_anchor {
 		return false
 	}
@@ -1077,23 +1103,6 @@ conv_jump_to_search_row :: proc(v: ^Conversation_View, row: int) -> bool {
 	return true
 }
 
-conv_truncate_from :: proc(v: ^Conversation_View, target_raw: int) {
-	clear(&v.pending)
-	v.pending_clipped = false
-	target := max(v.first_id, min(target_raw, conv_end(v)))
-	for conv_end(v) > target {
-		slot := (v.first + len(v.lines) - 1) % v.max_lines_cap
-		conv_line_deinit(&v.lines[slot], v.allocator)
-		resize(&v.lines, len(v.lines) - 1)
-	}
-	v.tool_layout_end = min(v.tool_layout_end, target)
-	conv_follow_latest(v)
-	clear(&v.hit_rows)
-	clear(&v.scroll_rows)
-	v.search_hit_row = nil
-	conv_clear_mouse_gesture(v)
-}
-
 conv_scroll_index :: proc(v: ^Conversation_View, target_end: int) -> int {
 	low := 0
 	high := len(v.scroll_rows)
@@ -1297,19 +1306,6 @@ conv_scroll_down :: proc(v: ^Conversation_View, amount: int) {
 		v.anchor = next
 	}
 	v.anchor_skip = 0
-}
-
-conv_handle_scroll_key :: proc(v: ^Conversation_View, final: u8, params: string) -> bool {
-	if (final == 'F' && len(params) == 0) || (final == '~' && (params == "4" || params == "8")) {
-		conv_follow_latest(v)
-	} else if final == '~' && params == "5" {
-		conv_scroll_up(v, max(1, v.body_height - 1))
-	} else if final == '~' && params == "6" {
-		conv_scroll_down(v, max(1, v.body_height - 1))
-	} else {
-		return false
-	}
-	return true
 }
 
 // next_line 的变体：空串产生一行空行，供逐行工具输出/思考文本使用。
