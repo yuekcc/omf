@@ -45,16 +45,16 @@ read_input_timeout :: proc(buf: []u8, timeout_ms: int) -> (n: int, timed_out: bo
 	fds := [1]posix.pollfd{{fd = fd, events = {.IN}}}
 	res := posix.poll(&fds[0], 1, c.int(timeout_ms))
 	if res < 0 {
-		if posix.errno() == .EINTR {
-			return 0, true, false
-		}
-		return 0, false, true
+		return 0, true, false
 	}
 	if res == 0 {
 		return 0, true, false
 	}
 	got, err := os.read(os.stdin, buf)
-	if err != nil || got <= 0 {
+	if err != nil {
+		return 0, true, false
+	}
+	if got <= 0 {
 		return 0, false, true
 	}
 	return got, false, false

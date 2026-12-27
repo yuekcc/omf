@@ -356,10 +356,6 @@ autocomplete_populate_paths :: proc(p: ^Autocomplete_Popup, token: string, base_
 	}
 	scanned := 0
 	for entry in entries {
-		scanned += 1
-		if scanned > AUTOCOMPLETE_MAX_SCAN {
-			break
-		}
 		name := entry.name
 		if name == ".git" {
 			continue
@@ -375,6 +371,10 @@ autocomplete_populate_paths :: proc(p: ^Autocomplete_Popup, token: string, base_
 				continue
 			}
 		}
+		if scanned >= AUTOCOMPLETE_MAX_SCAN {
+			break
+		}
+		scanned += 1
 		prefix_boost: i32 = 0
 		if len(leaf_part) > 0 && starts_with_fold_ascii(name, leaf_part) {
 			prefix_boost = 100
@@ -454,10 +454,11 @@ autocomplete_render_lines :: proc(
 		append_truncated_ansi(&clipped, strings.to_string(raw), max_cols, "...")
 		out[idx - start] = strings.to_string(clipped)
 	}
-	info := fmt.aprintf("  {}/{} · ↑/↓ select · Tab/Enter accept · Esc close", p.selected + 1, total, allocator = allocator)
 	raw: strings.Builder
 	strings.builder_init_none(&raw, allocator)
-	theme_paint(&raw, th, .muted, info)
+	theme_open(&raw, th, .muted)
+	fmt.sbprintf(&raw, "  {}/{} · ↑/↓ select · Tab/Enter accept · Esc close", p.selected + 1, total)
+	theme_close(&raw, th)
 	clipped: strings.Builder
 	strings.builder_init_none(&clipped, allocator)
 	append_truncated_ansi(&clipped, strings.to_string(raw), max_cols, "...")

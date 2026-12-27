@@ -5,6 +5,7 @@ import "core:os"
 import "core:sync"
 import "core:sys/windows"
 import "core:thread"
+import "core:time"
 
 Raw_Mode :: struct {
 	input_handle:  windows.HANDLE,
@@ -113,26 +114,42 @@ input_reader_run :: proc(_: rawptr) {
 	buf: [4096]u8
 	for {
 		n, err := os.read(os.stdin, buf[:])
-		if err != nil || n <= 0 {
+		if n > 0 {
 			sync.mutex_lock(&input_reader.mutex)
-			input_reader.eof = true
+			append(&input_reader.data, ..buf[:n])
 			sync.mutex_unlock(&input_reader.mutex)
-			windows.SetEvent(input_reader.event)
-			return
+			if input_reader.event != nil {
+				windows.SetEvent(input_reader.event)
+			}
+			continue
+		}
+		if err != nil {
+			time.sleep(10 * time.Millisecond)
+			continue
 		}
 		sync.mutex_lock(&input_reader.mutex)
-		append(&input_reader.data, ..buf[:n])
+		input_reader.eof = true
+		input_reader.started = false
 		sync.mutex_unlock(&input_reader.mutex)
-		windows.SetEvent(input_reader.event)
+		if input_reader.event != nil {
+			windows.SetEvent(input_reader.event)
+		}
+		return
 	}
 }
 
 read_input_timeout :: proc(buf: []u8, timeout_ms: int) -> (n: int, timed_out: bool, eof: bool) {
 	if !input_reader.started {
-		input_reader.event = windows.CreateEventW(nil, false, false, nil)
-		input_reader.data = make([dynamic]u8, 0, 4096)
+		sync.mutex_lock(&input_reader.mutex)
+		if input_reader.event == nil {
+			input_reader.event = windows.CreateEventW(nil, false, false, nil)
+			input_reader.data = make([dynamic]u8, 0, 4096)
+		}
+		clear(&input_reader.data)
+		input_reader.eof = false
 		input_reader.thread = thread.create_and_start_with_data(nil, input_reader_run, nil, .Normal, true)
 		input_reader.started = true
+		sync.mutex_unlock(&input_reader.mutex)
 	}
 	sync.mutex_lock(&input_reader.mutex)
 	pending := len(input_reader.data)
