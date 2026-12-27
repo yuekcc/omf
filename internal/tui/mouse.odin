@@ -107,6 +107,7 @@ Enhanced_Key_Kind :: enum {
 Enhanced_Key :: struct {
 	kind: Enhanced_Key_Kind,
 	byte: u8,
+	mods: Key_Mods,
 }
 
 enhanced_key_parse :: proc(final: u8, params: string) -> (key: Enhanced_Key, ok: bool) {
@@ -208,7 +209,14 @@ enhanced_decode :: proc(cp: int, shifted_cp: int, base_cp: int, mod_raw: int) ->
 	// 特殊键：Enter / KP_Enter / Tab / Escape / Backspace。
 	if key_cp == 13 || key_cp == 57414 {
 		if !ctrl && (shift || alt) {
-			return Enhanced_Key{kind = .newline}
+			mods: Key_Mods
+			if shift {
+				mods |= {.shift}
+			}
+			if alt {
+				mods |= {.alt}
+			}
+			return Enhanced_Key{kind = .newline, mods = mods}
 		}
 		if mask == 0 {
 			return Enhanced_Key{kind = .byte, byte = '\r'}

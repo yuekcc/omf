@@ -530,7 +530,7 @@ emit_enhanced_key :: proc(d: ^Input_Decoder, ek: Enhanced_Key) {
 	case .escape:
 		emit_key(d, .escape)
 	case .newline:
-		emit_key(d, .enter, 0, {.shift})
+		emit_key(d, .enter, 0, ek.mods)
 	case .shift_tab:
 		emit_key(d, .tab, 0, {.shift})
 	case .ignore:
@@ -647,12 +647,15 @@ emit_paste :: proc(d: ^Input_Decoder) {
 	flush_paste_match(d)
 	out: strings.Builder
 	strings.builder_init_none(&out, d.allocator)
+	raw := string(d.paste[:])
 	i := 0
-	for i < len(d.paste) {
-		b := d.paste[i]
-		if b == '\r' {
+	for i < len(raw) {
+		b := raw[i]
+		if b == 0x1b {
+			i = skip_escape_sequence(raw, i)
+		} else if b == '\r' {
 			strings.write_byte(&out, '\n')
-			if i + 1 < len(d.paste) && d.paste[i + 1] == '\n' {
+			if i + 1 < len(raw) && raw[i + 1] == '\n' {
 				i += 2
 			} else {
 				i += 1
