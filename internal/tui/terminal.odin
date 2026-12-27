@@ -286,10 +286,14 @@ append_clipped_text :: proc(b: ^strings.Builder, text: string, max_cols: int) ->
 	return columns
 }
 
-// 保留 ANSI 的裁剪：超过 max_cols 时截断并补 ellipsis，返回输出列宽。
+// 保留 ANSI 的裁剪：超过 max_cols 时截断并补 ellipsis，返回实际输出的列宽。
 append_truncated_ansi :: proc(b: ^strings.Builder, text: string, max_cols: int, ellipsis: string) -> int {
+	if max_cols <= 0 {
+		return 0
+	}
 	total := visible_width(text)
 	if total <= max_cols {
+		columns := 0
 		i := 0
 		for i < len(text) {
 			if text[i] == 0x1b {
@@ -300,24 +304,29 @@ append_truncated_ansi :: proc(b: ^strings.Builder, text: string, max_cols: int, 
 				break
 			} else if text[i] == '\t' {
 				strings.write_string(b, "    ")
+				columns += 4
 				i += 1
 			} else if text[i] < 0x20 || text[i] == 0x7f {
 				strings.write_byte(b, '?')
+				columns += 1
 				i += 1
 			} else {
 				step := decode_utf8_step(text[i:])
 				if !step.valid {
 					strings.write_string(b, "\xef\xbf\xbd")
+					columns += 1
 				} else {
 					strings.write_string(b, text[i : i + step.len])
+					columns += codepoint_width(step.cp)
 				}
 				i += max(step.len, 1)
 			}
 		}
-		return total
+		return columns
 	}
 	ell_cols := visible_width(ellipsis)
-	budget := max_cols > ell_cols ? max_cols - ell_cols : 0
+	use_ellipsis := ell_cols > 0 && ell_cols <= max_cols
+	budget := use_ellipsis ? max_cols - ell_cols : max_cols
 	cols := 0
 	i := 0
 	active_sgr := false
@@ -367,7 +376,11 @@ append_truncated_ansi :: proc(b: ^strings.Builder, text: string, max_cols: int, 
 		cols += w
 		i += step.len
 	}
-	if max_cols >= ell_cols && len(ellipsis) > 0 {
+	for cols < budget {
+		strings.write_byte(b, ' ')
+		cols += 1
+	}
+	if use_ellipsis {
 		strings.write_string(b, ellipsis)
 		cols += ell_cols
 	}

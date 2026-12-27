@@ -44,7 +44,10 @@ dialog_scroll_offset :: proc(current, total, page_size_raw: int, key: u8) -> int
 DIALOG_HINT :: "↑/↓ scroll · PgUp/PgDn page · Esc close"
 
 dialog_render_lines :: proc(allocator: runtime.Allocator, th: Theme, spec: Dialog_Spec, cols_raw: int) -> []string {
-	max_cols := max(12, cols_raw - 1)
+	max_cols := max(4, cols_raw - 1)
+	if max_cols - 4 < 1 {
+		return nil
+	}
 	content_w := visible_width(spec.title) + 4
 	if len(spec.hint) > 0 {
 		content_w = max(content_w, visible_width(spec.hint) + 4)

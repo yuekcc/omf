@@ -214,66 +214,67 @@ search_plain_text_alloc :: proc(allocator: runtime.Allocator, text: string) -> s
 	return strings.to_string(out)
 }
 
-search_plain_index_map :: proc(allocator: runtime.Allocator, text: string) -> []int {
-	m := make([dynamic]int, 0, len(text), allocator)
-	i := 0
-	for i < len(text) {
-		if text[i] == 0x1b {
-			i = skip_escape_sequence(text, i)
-			continue
-		}
-		append(&m, i)
-		i += 1
-	}
-	return m[:]
-}
-
-// 把查询命中处加反显高亮，同时不破坏原有 SGR 状态。
+// 把查询命中处加反显高亮；匹配跨过 SGR 序列时，在转义之后重新打开反显。
 search_highlight_alloc :: proc(allocator: runtime.Allocator, th: Theme, text: string, query: string) -> string {
-	if len(query) == 0 {
+	if len(query) == 0 || th.mode == .none {
 		return strings.clone(text, allocator)
 	}
 	plain := search_plain_text_alloc(allocator, text)
-	if _, found := search_find_bytes(plain, query); !found {
+	matches := make([dynamic][2]int, 0, 4, allocator)
+	pos := 0
+	for pos <= len(plain) {
+		offset, found := search_find_bytes(plain[pos:], query)
+		if !found {
+			break
+		}
+		start := pos + offset
+		append(&matches, [2]int{start, start + len(query)})
+		pos = start + len(query)
+	}
+	if len(matches) == 0 {
+		delete(matches)
 		return strings.clone(text, allocator)
 	}
-	map_idx := search_plain_index_map(allocator, text)
 	out: strings.Builder
 	strings.builder_init_none(&out, allocator)
 	plain_pos := 0
-	text_pos := 0
-	for text_pos < len(text) {
-		if text[text_pos] == 0x1b {
-			next := skip_escape_sequence(text, text_pos)
-			strings.write_string(&out, text[text_pos:next])
-			text_pos = next
-			continue
-		}
-		if offset, found := search_find_bytes(plain[plain_pos:], query); found {
-			match_start := plain_pos + offset
-			byte_start := match_start < len(map_idx) ? map_idx[match_start] : len(text)
-			byte_end := match_start + len(query) < len(map_idx) ? map_idx[match_start + len(query)] : len(text)
-			for text_pos < byte_start {
-				if text[text_pos] == 0x1b {
-					next := skip_escape_sequence(text, text_pos)
-					strings.write_string(&out, text[text_pos:next])
-					text_pos = next
-					continue
-				}
-				strings.write_byte(&out, text[text_pos])
-				text_pos += 1
+	i := 0
+	match_idx := 0
+	highlighted := false
+	for i < len(text) {
+		if text[i] == 0x1b {
+			if highlighted && plain_pos >= matches[match_idx][1] {
+				strings.write_string(&out, "\x1b[27m")
+				highlighted = false
 			}
-			theme_open(&out, th, .selection)
-			strings.write_string(&out, text[byte_start:byte_end])
-			theme_close(&out, th)
-			text_pos = byte_end
-			plain_pos = match_start + len(query)
+			next := skip_escape_sequence(text, i)
+			seq := text[i:next]
+			strings.write_string(&out, seq)
+			if highlighted && len(seq) >= 3 && seq[1] == '[' && seq[len(seq) - 1] == 'm' {
+				strings.write_string(&out, "\x1b[7m")
+			}
+			i = next
 			continue
 		}
-		strings.write_byte(&out, text[text_pos])
-		text_pos += 1
+		for match_idx < len(matches) && plain_pos >= matches[match_idx][1] {
+			match_idx += 1
+		}
+		want_highlight := match_idx < len(matches) && plain_pos >= matches[match_idx][0] && plain_pos < matches[match_idx][1]
+		if want_highlight && !highlighted {
+			strings.write_string(&out, "\x1b[7m")
+			highlighted = true
+		} else if !want_highlight && highlighted {
+			strings.write_string(&out, "\x1b[27m")
+			highlighted = false
+		}
+		strings.write_byte(&out, text[i])
+		i += 1
 		plain_pos += 1
 	}
+	if highlighted {
+		strings.write_string(&out, "\x1b[27m")
+	}
+	delete(matches)
 	return strings.to_string(out)
 }
 
