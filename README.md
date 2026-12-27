@@ -3,17 +3,17 @@
 一个最小的 coding agent，拆成三个 Odin 包：
 
 - `omf`：agent SDK。实现 agent loop、会话目录、skills、bash 工具和 Responses API 客户端。它不访问终端、不读取命令行参数、不安装信号处理程序。
-- `omf-tui`：命令行与交互入口。负责参数解析、交互循环、headless 运行、终端输出、Ctrl-C 和结果文件。
+- `omf-tui`：命令行与交互入口。负责参数解析、全屏 TUI、headless 运行、终端输出、Ctrl-C 和结果文件。
 - `omf-acp`：ACP（Agent Client Protocol）适配器，让 Zed 等支持 ACP 的编辑器通过 stdio 集成 omf。
-- `lineedit`：交互行编辑库，供 `omf-tui` 按行读取交互输入；非 tty 的管道输入走按行读取。
+- `lineedit`：独立的行编辑库，仓库里保留但 `omf-tui` 已不再导入；交互模式改用自研的全屏输入区。
 
-复制来的 `lineedit` 和 `omf` 系列都只用 Odin 自带库（`core` / `base`）；模型接口用 OpenAI Responses API，HTTP 请求使用 `vendor:curl`（libcurl），不调用外部 `curl`。
+`omf` 系列只用 Odin 自带库与 vendor 包；模型接口用 OpenAI Responses API，HTTP 请求使用 `vendor:curl`（libcurl），Markdown 解析使用 `vendor:commonmark`（cmark），输入区编辑原语使用 `core:text/edit`，不调用外部 `curl`。
 
 ## 编译与运行
 
 ```bash
 odin build omf-tui -out:omf.exe         # 也可以 -o:speed
-./omf.exe                               # 交互模式
+./omf.exe                               # 全屏交互模式（需要 TTY）
 ./omf.exe -p "列出当前目录的文件"        # 单次任务，最终回复打到 stdout
 ./omf.exe --sessions                    # 列出会话
 ./omf.exe --skills                      # 列出本目录会被告知的 skills
@@ -25,6 +25,16 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 ```
 
 默认端点 `http://127.0.0.1:8788/v1`，api_key 默认 `sk-1234`。如果 `api_key_env`（默认 `OPENAI_API_KEY`）指向的环境变量已设置，程序优先使用该环境变量的值。Windows 上命令只在 Git Bash 里执行：按 `OMF_BASH` 环境变量、PATH 上 `git` 所在的 Git 安装目录、`ProgramFiles` / `ProgramFiles(x86)` / `LOCALAPPDATA` 的顺序查找 `bash.exe`，PATH 里的 `bash.exe` 也只在不是 WSL 启动器（`System32`、`WindowsApps`）时才用。找不到 Git Bash 时 bash 工具直接报错，不退回 WSL。其它系统用 PATH 上的 `bash` 或 `sh`。`-p` 的参数或位置参数写 `-` 时，程序从标准输入读取任务。
+
+## 交互模式（全屏 TUI）
+
+交互模式需要标准输入和输出都是 TTY；非 TTY 时程序报错并以 1 退出，不会退回逐行模式。界面进入备用屏，由 `Fullscreen_Renderer` 只重绘变化行，退出或 Ctrl-D 时恢复终端。
+
+- 编辑：Enter 提交；Shift+Enter、Alt+Enter 或行尾 `\` 加 Enter 换行；Tab 补全 `/` 命令和 `/skill:名称`、Enter 接受当前建议；↑/↓ 浏览多行或历史，Ctrl-P/Ctrl-N 或 Alt+↑/↓ 在用户消息间跳转；Ctrl-A/E/B/F、Ctrl-W/U/K、选区复制/剪切（Ctrl-C/Ctrl-X，OSC 52）等常用行编辑键可用。
+- 视图：Ctrl-O 展开/折叠工具输出和思考块；PgUp/PgDn 滚动；Ctrl-F 在输入为空时打开转写搜索，输入字面量、↑/↓ 切换命中、Esc 取消；鼠标可滚轮、拖滚动条、点折叠行、选择文本。支持括号粘贴和 SGR 鼠标。
+- 运行中：模型回合在 worker 线程里执行，界面继续响应；此时 Enter 把新消息排队，当前回合结束后自动提交；Ctrl-C 在空闲时清空输入，在回合运行中中断当前回合；Ctrl-D 在空输入时退出。
+- 命令：`/help` 打开可滚动帮助对话框；`/status`、`/transcript`、`/skills` 的输出写入会话视图；`/quit`（或 `/exit`、`/q`）退出。
+- Markdown 由 `vendor:commonmark` 解析；终端只负责标题、列表、引用、行内样式、代码块高亮和 GFM 管道表格的布局与配色。
 
 ## 配置
 
@@ -66,17 +76,27 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | `home_permissions_*.odin` | 会话根目录只对自己开放（0700） |
 | `tests.odin` | SDK 侧的 `@(test)` 小测试：解析、配对、截断、编辑采纳、会话查找、图片限额 |
 
-### `omf-tui`（CLI / TUI）
+### `omf-tui`（CLI / 全屏 TUI）
 
 | 文件 | 作用 |
 | --- | --- |
 | `main.odin` | 参数解析、会话选择、headless / 交互入口、Ctrl-C 处理、崩溃诊断 |
+| `app.odin` | 交互事件循环、worker 线程、键盘/鼠标/粘贴处理、命令与排队消息 |
+| `fullscreen.odin` | 全屏布局、逐行绘制、置顶用户消息、对话框覆盖层、滚动条和剪贴板提取 |
+| `conversation.odin` | 有界会话记录 ring、工具输出折叠、滚动锚点、消息跳转和搜索命中 |
+| `renderer.odin` | 备用屏行差分绘制器与同步输出 |
+| `terminal.odin`, `terminal_windows.odin`, `terminal_posix.odin` | UTF-8/ANSI 宽度、折行、裁剪，终端尺寸，原始模式和带超时读取 |
+| `input_decoder.odin` | legacy 键盘、Kitty CSI-u / modifyOtherKeys、SGR 鼠标和括号粘贴解码 |
+| `editor.odin`, `prompt_layout.odin` | 自研输入区：多行编辑、历史、选区和补全弹窗接入；输入行布局 |
+| `autocomplete.odin` | `/` 命令与 `/skill:名称`、`@` 文件路径补全弹窗 |
+| `markdown.odin`, `diff_view.odin`, `message.odin`, `tool_card.odin`, `search.odin`, `dialog.odin`, `chrome.odin` | 对话视图组件：Markdown 渲染、diff、用户面板/思考块、工具卡片、搜索、对话框、加载动画和页脚 |
+| `theme.odin`, `text_selection.odin`, `mouse.odin`, `mouse_interaction.odin` | 语义配色、文本选择高亮、鼠标与增强按键解析和交互 |
 | `headless.odin` | headless 开场任务、运行、退出码、`result.md` |
-| `render.odin` | 朴素终端渲染：把 SDK 事件写到 stdout 或 stderr，并去掉控制序列 |
+| `render.odin` | headless 的朴素终端渲染：把 SDK 事件写到 stderr，并去掉控制序列 |
 | `skills_display.odin` | `--skills` 与 `/skills` 的清单，供用户阅读 |
 | `console_windows.odin` | Windows 控制台绑定（`AttachConsole` / `AllocConsole`）、UTF-8 代码页与控制台事件处理程序 |
 | `signal_posix.odin` | POSIX 上的 Ctrl-C 信号处理程序（`core:sys/posix`） |
-| `tests.odin` | TUI 侧的 `@(test)` 小测试：参数解析、渲染清洗、信号处理、headless 续会话 |
+| `tests.odin` | TUI 侧的 `@(test)` 小测试：参数解析、渲染清洗、信号处理、输入、补全、Markdown、会话视图和 headless 续会话 |
 
 ### `omf-acp`（ACP 适配器）
 
@@ -87,9 +107,9 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 
 ### `lineedit`（行编辑器）
 
-来自 ap 项目的独立行编辑库，接口见 `lineedit/README.md`。只有 `omf-tui` 交互模式使用：tty 上使用行编辑、历史、补全和 raw 模式；补全只认 `/` 开头的输入，去掉斜杠后按子序列模糊匹配内置命令和 `/skill:名称`（不区分大小写，连续和词首命中排在前面）；单独的 `/` 列出全部；非 tty 时按行读取管道输入。`omf-acp` 走 stdio 协议流，不用行编辑器。
+来自 ap 项目的独立行编辑库，接口见 `lineedit/README.md`。它现在不再被 `omf-tui` 导入，保留在仓库里可单独使用和测试。
 
-依赖方向是单向的。`omf-tui` 和 `omf-acp` 导入 `omf`，`omf-tui` 还导入 `lineedit`；`omf` 和 `lineedit` 不引用它们。`omf` 也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏。会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
+依赖方向是单向的。`omf-tui` 和 `omf-acp` 导入 `omf`；`omf` 不引用它们。`omf` 也不包含终端、信号、参数解析或协议代码。`omf` 只导出宿主需要的类型和过程，其余内部实现用 `@(private)` 隐藏。会话格式和目录布局由 omf 自己定义，不承诺与其它实现互通。
 
 ## SDK 宿主接口
 
@@ -189,8 +209,8 @@ ACP 侧的行为：
 
 - 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。不流式、不重试。
 - HTTP 请求使用 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。程序通过 libcurl 的进度回调结束正在等待的请求。
-- 内存：`omf` 里都用默认分配器分配、不逐个释放。`omf-tui` 进程运行时间短。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束后整体释放。空闲会话只保留目录和 id。运行测试时加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
-- Ctrl-C：宿主（`omf-tui`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。在提示符处按 Ctrl-C 只清除当前这一行：tty 上由 lineedit 在 raw 模式里收到 Cancel，离开 raw 后（模型回合运行期间）由信号处理程序触发中断。在 Windows 交互模式下没有控制台时，程序先调用 `AttachConsole` 附加到父进程的控制台。这一步失败时，程序调用 `AllocConsole` 新建控制台，并恢复原来的标准句柄。
+- 内存：`omf` 里都用默认分配器分配、不逐个释放。`omf-tui` 的会话 ring 按上限淘汰旧行并释放对应字符串，渲染帧使用临时分配器并在每帧结束释放。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束后整体释放。空闲会话只保留目录和 id。运行测试时加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
+- Ctrl-C：宿主（`omf-tui`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。全屏 TUI 在 raw 模式下把 Ctrl-C 当普通按键（`0x03`）解码：回合运行中中断当前回合并保留草稿，空闲时清空输入；外部信号仍然通过处理程序置中断标志。在 Windows 上 raw 模式会切到 UTF-8 代码页并启用 VT 输入；退出时恢复控制台模式、备用屏、鼠标和光标。
 - 终止进程：超时或中断时，Windows 上命令放在 Job Object 里，`TerminateJobObject` 连同子进程一起结束（分配 Job 失败时退回 `taskkill /T`）；POSIX 上 `os.process_kill` 只终止 shell 本身，要运行长时间任务时请自行用 nohup 在后台启动它，并把输出写到日志文件。
 - Windows 上的 bash：命令不作为 `bash -lc` 的参数直接传（Git Bash 会合并引号里的反斜杠），而是放进 `__OMF_COMMAND` 环境变量再 `eval`；超过 30000 个 UTF-16 码元时写临时脚本文件。启动 bash 时设 `CHERE_INVOKING=1`，登录 profile 不会切走 workdir。
 - 手动编辑 transcript：服务接受前不改写 `transcript.last_good.json`；服务拒绝（HTTP 400，或 422 且诊断指向输入内容结构）时恢复上次被接受的版本，接上本轮新加的条目后重试一次。本轮工具执行后只在末尾追加图片的编辑接在本轮输出之后，保持已有 reasoning 的前缀不变。
@@ -211,7 +231,6 @@ ACP 侧的行为：
 - hooks/MCP
 - 模型价格与成本
 - Web 与桌面界面
-- 富终端渲染
 - 图片保存到文件和剪贴板粘贴
 
 ## 测试与检查

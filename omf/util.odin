@@ -243,7 +243,7 @@ absolute_path :: proc(path: string) -> string {
 @(private)
 sha256_hex :: proc(data: string) -> string {
 	digest := hash.hash_string(.SHA256, data, context.temp_allocator)
-	encoded, err := hex.encode(digest, context.temp_allocator)
+	encoded, err := hex.encode(digest, context.allocator)
 	if err != nil {
 		return ""
 	}

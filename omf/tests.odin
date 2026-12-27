@@ -6,6 +6,7 @@ import "core:encoding/json"
 import "core:net"
 import "core:os"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:thread"
@@ -1314,4 +1315,18 @@ test_windows_bash_kills_child_processes :: proc(t: ^testing.T) {
 		time.sleep(2600 * time.Millisecond)
 		testing.expect(t, !os.is_file(join_path(workdir, "child.txt")))
 	}
+}
+
+// 目标：sha256_hex 的结果存进 agent.transcript_sha 后，不依赖调用线程的临时分配器。
+@(test)
+test_sha256_hex_outlives_temp_allocator :: proc(t: ^testing.T) {
+	saved := context.temp_allocator
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	context.temp_allocator = mem.dynamic_arena_allocator(&arena)
+	digest := sha256_hex("abc")
+	context.temp_allocator = saved
+	mem.dynamic_arena_destroy(&arena)
+	defer delete(digest, context.allocator)
+	testing.expect_value(t, digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 }
