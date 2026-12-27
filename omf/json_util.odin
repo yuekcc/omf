@@ -243,6 +243,62 @@ item_type :: proc(item: json.Value) -> string {
 	return obj_string(object, "type")
 }
 
+// json_equal 比较两个 JSON 值在结构上是否相同：对象不看键的顺序，整数和小数按数值比较。
+@(private)
+json_equal :: proc(a, b: json.Value) -> bool {
+	#partial switch va in a {
+	case json.Null:
+		_, ok := b.(json.Null)
+		return ok
+	case bool:
+		vb, ok := b.(bool)
+		return ok && va == vb
+	case string:
+		vb, ok := b.(string)
+		return ok && va == vb
+	case json.Integer:
+		#partial switch vb in b {
+		case json.Integer:
+			return va == vb
+		case json.Float:
+			return f64(va) == f64(vb)
+		}
+		return false
+	case json.Float:
+		#partial switch vb in b {
+		case json.Float:
+			return va == vb
+		case json.Integer:
+			return f64(va) == f64(vb)
+		}
+		return false
+	case json.Array:
+		vb, ok := b.(json.Array)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for index in 0 ..< len(va) {
+			if !json_equal(va[index], vb[index]) {
+				return false
+			}
+		}
+		return true
+	case json.Object:
+		vb, ok := b.(json.Object)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for key, value in va {
+			other, present := vb[key]
+			if !present || !json_equal(value, other) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // without_key 复制一个对象，去掉某个键（id 不必回传给 store=false 的接口）。
 @(private)
 without_key :: proc(object: json.Object, key: string) -> json.Object {

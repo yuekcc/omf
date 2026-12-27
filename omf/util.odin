@@ -7,6 +7,7 @@ package omf
 import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:fmt"
+import "core:io"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -103,14 +104,42 @@ round_1 :: proc(value: f64) -> f64 {
 	return f64(i64(value * 10 + 0.5)) / 10
 }
 
+// is_permission_error 报告错误是不是另一个进程短暂占用文件造成的。
+// 只有 Windows 会出现这种情况：杀毒软件或编辑器打开着文件时，读写会被拒绝。
+@(private)
+is_permission_error :: proc(err: os.Error) -> bool {
+	when ODIN_OS == .Windows {
+		#partial switch e in err {
+		case io.Error:
+			return e == .Permission_Denied
+		}
+	}
+	return false
+}
+
 // read_bytes 读整个文件；失败时返回 false，不返回部分内容。
+// Windows 上被短暂占用时稍等再试，不把一次拒绝当成文件不存在或损坏。
 @(private)
 read_bytes :: proc(path: string) -> ([]byte, bool) {
-	data, err := os.read_entire_file(path, context.allocator)
-	if err != nil {
+	when ODIN_OS == .Windows {
+		for attempt in 0 ..< 40 {
+			data, err := os.read_entire_file(path, context.allocator)
+			if err == nil {
+				return data, true
+			}
+			if !is_permission_error(err) {
+				return nil, false
+			}
+			time.sleep(5 * time.Millisecond if attempt < 20 else 20 * time.Millisecond)
+		}
 		return nil, false
+	} else {
+		data, err := os.read_entire_file(path, context.allocator)
+		if err != nil {
+			return nil, false
+		}
+		return data, true
 	}
-	return data, true
 }
 
 // read_text 读整个文件，把非法 UTF-8 换成替换字符：工具输出常常不是合法 UTF-8，
@@ -137,17 +166,33 @@ repair_utf8 :: proc(text: string) -> string {
 }
 
 // write_bytes_atomic 先写临时文件再改名，让读的一方永远看不到半截文件。
+// Windows 上目标文件被另一个进程短暂打开时改名会失败，稍等再试。
 @(private)
 write_bytes_atomic :: proc(path: string, data: []byte) -> bool {
 	tmp := strings.concatenate({path, ".tmp"})
 	if err := os.write_entire_file(tmp, data); err != nil {
 		return false
 	}
-	if err := os.rename(tmp, path); err != nil {
+	when ODIN_OS == .Windows {
+		for _ in 0 ..< 40 {
+			err := os.rename(tmp, path)
+			if err == nil {
+				return true
+			}
+			if !is_permission_error(err) {
+				break
+			}
+			time.sleep(25 * time.Millisecond)
+		}
 		os.remove(tmp)
 		return false
+	} else {
+		if err := os.rename(tmp, path); err != nil {
+			os.remove(tmp)
+			return false
+		}
+		return true
 	}
-	return true
 }
 
 // write_text 覆盖写一个文件。

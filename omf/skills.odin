@@ -48,23 +48,21 @@ git_root :: proc(cwd: string) -> (string, bool) {
 	return "", false
 }
 
-// front_matter 读 SKILL.md 开头两条 --- 之间的 `key: value`。
+// parse_header 读 SKILL.md 开头两条 --- 之间的 `key: value`，并报告头部是否完整。
 // 值可以带引号，也可以写在 `>` 或 `|` 后面的缩进行里；只认这几行，别的 YAML 不读。
+// 没看到闭合的 ---（比如被扫描上限截断）时返回 false，调用方不能相信缺失的字段。
 @(private)
-front_matter :: proc(text: string) -> map[string]string {
+parse_header :: proc(text: string) -> (map[string]string, bool) {
 	out := make(map[string]string, 4)
 	lines := strings.split_lines(text)
-	if len(lines) == 0 {
-		return out
-	}
-	if strings.trim_space(lines[0]) != "---" {
-		return out
+	if len(lines) == 0 || strings.trim_space(lines[0]) != "---" {
+		return out, true
 	}
 	key := ""
 	for index in 1 ..< len(lines) {
 		line := lines[index]
 		if strings.trim_space(line) == "---" {
-			break
+			return out, true
 		}
 		if key != "" && len(line) > 0 && (line[0] == ' ' || line[0] == CH_TAB) {
 			// 缩进行是上一行的续行。
@@ -85,25 +83,20 @@ front_matter :: proc(text: string) -> map[string]string {
 		key = name
 		if value == ">" || value == "|" || value == ">-" || value == "|-" {
 			out[key] = ""
+		} else if len(value) >= 2 && (value[0] == '"' || value[0] == 39) && value[len(value) - 1] == value[0] {
+			out[key] = value[1:len(value) - 1]
 		} else {
-			out[key] = trim_quotes(value)
+			out[key] = value
 		}
 	}
-	return out
+	return out, false
 }
 
-// trim_quotes 去掉两端的引号。
+// front_matter 只取头部字段。
 @(private)
-trim_quotes :: proc(text: string) -> string {
-	start := 0
-	end := len(text)
-	for start < end && (text[start] == '"' || text[start] == 39) {
-		start += 1
-	}
-	for end > start && (text[end - 1] == '"' || text[end - 1] == 39) {
-		end -= 1
-	}
-	return text[start:end]
+front_matter :: proc(text: string) -> map[string]string {
+	meta, _ := parse_header(text)
+	return meta
 }
 
 // collapse_spaces 把连续空白压成一个空格。
@@ -133,14 +126,30 @@ model_invocation_allowed :: proc(value: string) -> bool {
 	return lower != "true" && lower != "yes" && lower != "1"
 }
 
-// skill_dirs 是找 skill 的目录，按优先级排列：用户自己的（本框架的 home、共用的 ~/.agents/skills），
-// 然后仓库的和 cwd 的 —— 靠后的同名 skill 覆盖靠前的。
-skill_dirs :: proc(cwd: string) -> []string {
-	dirs := make([dynamic]string, 0, 6)
-	append(&dirs, join_path(session_home(), "skills"))
-	if home, ok := user_home(); ok {
-		append(&dirs, join_path(home, ".agents", "skills"))
+// skill_dirs 是找 skill 的目录，按优先级排列（靠后的同名 skill 覆盖靠前的）：
+// 共用的 ~/.agents/skills（只在默认 profile 下）、本框架自己的 $OMF_HOME/skills，
+// 然后仓库的和 cwd 的。用户主目录本身不作为项目目录。
+@(private)
+shared_skills_dir :: proc(managed_home: string) -> (string, bool) {
+	home, ok := user_home()
+	if !ok {
+		return "", false
 	}
+	// 自定义的 OMF_HOME 是隔离的 profile，不读共享目录。
+	if !equal_path(absolute_path(managed_home), absolute_path(join_path(home, HOME_DIR_NAME))) {
+		return "", false
+	}
+	return join_path(home, ".agents", "skills"), true
+}
+
+skill_dirs :: proc(cwd: string) -> []string {
+	managed := session_home()
+	dirs := make([dynamic]string, 0, 6)
+	if shared, ok := shared_skills_dir(managed); ok {
+		append(&dirs, shared)
+	}
+	append(&dirs, join_path(managed, "skills"))
+	home, has_home := user_home()
 	bases := make([dynamic]string, 0, 2)
 	if root, ok := git_root(cwd); ok {
 		append(&bases, root)
@@ -151,6 +160,9 @@ skill_dirs :: proc(cwd: string) -> []string {
 		append(&bases, resolved)
 	}
 	for base in bases {
+		if has_home && equal_path(absolute_path(base), absolute_path(home)) {
+			continue
+		}
 		append(&dirs, join_path(base, ".agents", "skills"))
 		append(&dirs, join_path(base, HOME_DIR_NAME, "skills"))
 	}
@@ -179,7 +191,7 @@ read_skill :: proc(root: string, entry_name: string) -> (Skill, bool) {
 	if len(text) > SKILL_TEXT_LIMIT {
 		text = text[:utf8_cut_end(text, SKILL_TEXT_LIMIT)]
 	}
-	meta := front_matter(text)
+	meta, complete := parse_header(text)
 	name := meta["name"]
 	if name == "" {
 		name = entry_name
@@ -192,7 +204,8 @@ read_skill :: proc(root: string, entry_name: string) -> (Skill, bool) {
 			name = name,
 			description = description,
 			path = path,
-			model_invocation = model_invocation_allowed(meta["disable-model-invocation"]),
+			// 头部不完整时不能相信 disable-model-invocation 没写，按不允许模型调用处理。
+			model_invocation = complete && model_invocation_allowed(meta["disable-model-invocation"]),
 		},
 		true
 }

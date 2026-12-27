@@ -96,6 +96,8 @@ Agent :: struct {
 	interactive:    bool,
 	transcript_sha: string,
 	saved_len:      int,
+	edited_pending: bool,                 // 采纳了手动编辑，但服务还没接受
+	edit_tail:      [dynamic]json.Value, // 不在这次临时编辑里的本轮条目，被拒时补回
 	on_event:       Event_Handler,
 	event_data:     rawptr,
 	interrupt:      u32,
@@ -127,6 +129,7 @@ agent_new :: proc(home: string, interactive: bool) -> Agent {
 	agent.tools = tools_array()
 	agent.items = make([dynamic]json.Value, 0, 16)
 	agent.notes = make([dynamic]string, 0, 4)
+	agent.edit_tail = make([dynamic]json.Value, 0, 4)
 	agent.meta = Meta {
 		t0_unix    = now_unix(),
 		status     = STATUS_RUNNING,
@@ -250,6 +253,7 @@ load_prompt :: proc(agent: ^Agent) {
 }
 
 // save_transcript 重写 transcript.json，记住它的摘要，并在 good 时留一份 last_good。
+// 手动编辑还没被服务接受时（edited_pending），不改写 last_good，免得被拒后没东西可恢复。
 save_transcript :: proc(agent: ^Agent, good: bool = true) -> bool {
 	document := new_object(1)
 	document["items"] = array_value(agent.items)
@@ -262,13 +266,22 @@ save_transcript :: proc(agent: ^Agent, good: bool = true) -> bool {
 	agent.saved_len = len(agent.items)
 	// 与 load_state 里的 saved_len 赋值配对：saved_len 永远是"文件里已有的条数"。
 	assert(agent.saved_len == len(agent.items))
-	if good {
+	if good && !agent.edited_pending {
 		good_path := join_path(agent.state_dir, "transcript.last_good.json")
 		if !write_bytes_atomic(good_path, raw) {
 			warn("[omf] cannot write transcript.last_good.json in", agent.state_dir)
 		}
 	}
 	return true
+}
+
+// append_item 往 transcript 末尾加一条；手动编辑还没被接受时同时记进 edit_tail。
+@(private)
+append_item :: proc(agent: ^Agent, item: json.Value) {
+	append(&agent.items, item)
+	if agent.edited_pending {
+		append(&agent.edit_tail, item)
+	}
 }
 
 // flush_notes 把攒下的提示变成一条 developer 消息。框架的话总要给模型一个说法。
@@ -278,14 +291,16 @@ flush_notes :: proc(agent: ^Agent) {
 		return
 	}
 	text := strings.join(agent.notes[:], "\n")
-	append(&agent.items, provider_note(text))
+	append_item(agent, provider_note(text))
 	clear(&agent.notes)
 }
 
 // load_transcript_if_edited 在下次请求前采纳被编辑过的 transcript.json，
 // 并把本轮之后新加的那几条 item 接在后面。
+// mid_turn 为真（本轮工具执行完）时，只在末尾追加图片的编辑会接在本轮输出之后，
+// 保持已有 reasoning 的对话前缀不变。
 @(private)
-load_transcript_if_edited :: proc(agent: ^Agent) {
+load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 	path := transcript_path(agent)
 	data, ok := read_bytes(path)
 	if !ok {
@@ -295,7 +310,10 @@ load_transcript_if_edited :: proc(agent: ^Agent) {
 	if digest == agent.transcript_sha {
 		return
 	}
-	tail := agent.items[agent.saved_len:]
+	tail := ([]json.Value)(nil)
+	if agent.saved_len <= len(agent.items) {
+		tail = agent.items[agent.saved_len:]
+	}
 	loaded, items, load_error := parse_transcript(data)
 	if !loaded {
 		agent.transcript_sha = digest
@@ -309,15 +327,42 @@ load_transcript_if_edited :: proc(agent: ^Agent) {
 		return
 	}
 	before := agent.saved_len
-	rebuilt := make([dynamic]json.Value, 0, len(items) + len(tail))
-	append(&rebuilt, ..items)
-	append(&rebuilt, ..tail)
+	extra := ([]json.Value)(nil)
+	if len(items) >= before {
+		extra = items[before:]
+	}
+	append_view := mid_turn && len(extra) > 0 && len(items) >= before && before <= len(agent.items) &&
+		same_items(agent.items[:before], items[:before])
+	if append_view {
+		for item in extra {
+			if !image_message(item) {
+				append_view = false
+				break
+			}
+		}
+	}
+	rebuilt := make([dynamic]json.Value, 0, len(agent.items) + len(extra) if append_view else len(items) + len(tail))
+	if append_view {
+		// 本轮输出在前，只追加图片的编辑在后。
+		append(&rebuilt, ..agent.items[:])
+		append(&rebuilt, ..extra)
+	} else {
+		append(&rebuilt, ..items)
+		append(&rebuilt, ..tail)
+	}
 	agent.items = rebuilt
 	agent.transcript_sha = digest
-	agent.saved_len = len(items)
 	agent.meta.transcript_edits += 1
+	// 被服务拒绝时，恢复最近一次被接受的 transcript 再加上这些本轮条目。
+	agent.edit_tail = make([dynamic]json.Value, 0, len(tail))
+	append(&agent.edit_tail, ..tail)
+	agent.edited_pending = true
+	if !append_view {
+		// 文件里现在已有的条数，让保存前再改一次时只取它之后新增的条目。
+		agent.saved_len = len(items)
+	}
 	kept := ""
-	if len(tail) > 0 {
+	if len(tail) > 0 && !append_view {
 		kept = fmt.aprintf("; the {} items of the current turn were appended after them", len(tail))
 	}
 	append(
@@ -338,6 +383,54 @@ load_transcript_if_edited :: proc(agent: ^Agent) {
 		agent,
 		fmt.aprintf("transcript edited by the model: {} -> {} items", before, len(items)),
 	)
+}
+
+// image_message 报告一个 item 是不是只带文字和图片的用户消息（至少一张图片）。
+@(private)
+image_message :: proc(item: json.Value) -> bool {
+	object, ok := object_of(item)
+	if !ok {
+		return false
+	}
+	if kind := obj_string(object, "type"); kind != "" && kind != "message" {
+		return false
+	}
+	if obj_string(object, "role") != "user" {
+		return false
+	}
+	content, has_content := obj_array(object, "content")
+	if !has_content {
+		return false
+	}
+	has_image := false
+	for part_value in content {
+		part, is_object := object_of(part_value)
+		if !is_object {
+			return false
+		}
+		switch obj_string(part, "type") {
+		case "input_image":
+			has_image = true
+		case "input_text":
+		case:
+			return false
+		}
+	}
+	return has_image
+}
+
+// same_items 报告两段 item 在结构上是否相同。
+@(private)
+same_items :: proc(a, b: []json.Value) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for index in 0 ..< len(a) {
+		if !json_equal(a[index], b[index]) {
+			return false
+		}
+	}
+	return true
 }
 
 // parse_transcript 解析 transcript.json：{"items": [...]} 或直接一个数组，元素都得是对象。
@@ -548,6 +641,107 @@ failure_text :: proc(api_error: Api_Error) -> string {
 	return fmt.aprintf("the API answered HTTP {}: {}", api_error.status, head_of(api_error.body, 2000))
 }
 
+// rejects_transcript_edit 报告接口错误是不是因为不接受被改过的 transcript。
+// 400 一律当作这类错误；422 只在诊断提到输入内容的结构问题时才算，
+// 不把模型设置之类的参数错误当成 transcript 问题。
+@(private)
+rejects_transcript_edit :: proc(api_error: Api_Error) -> bool {
+	if api_error.status == 400 {
+		return true
+	}
+	if api_error.status == 422 {
+		body := strings.to_lower(api_error.body, context.temp_allocator)
+		mentions_input := strings.contains(body, "input") || strings.contains(body, "messages")
+		mentions_schema := strings.contains(body, "missing field") ||
+			strings.contains(body, "invalid type") ||
+			strings.contains(body, "unknown variant") ||
+			strings.contains(body, "unknown field")
+		return mentions_input && mentions_schema
+	}
+	return false
+}
+
+// revert_rejected_edit 在被拒后恢复上一次被服务接受的 transcript，并接上本轮条目。
+// 返回是否做了恢复；恢复后调用方可以再试一次请求。
+@(private)
+revert_rejected_edit :: proc(agent: ^Agent, api_error: Api_Error) -> bool {
+	if !agent.edited_pending || !rejects_transcript_edit(api_error) {
+		return false
+	}
+	good_path := join_path(agent.state_dir, "transcript.last_good.json")
+	good_value, good_ok := read_json_file(good_path)
+	if !good_ok {
+		return false
+	}
+	good_object, is_object := object_of(good_value)
+	if !is_object {
+		return false
+	}
+	good_items, has_items := obj_array(good_object, "items")
+	if !has_items {
+		return false
+	}
+	rebuilt := make([dynamic]json.Value, 0, len(good_items) + len(agent.edit_tail))
+	append(&rebuilt, ..good_items[:])
+	append(&rebuilt, ..agent.edit_tail[:])
+	agent.items = rebuilt
+	agent.edited_pending = false
+	clear(&agent.edit_tail)
+	detail := head_of(api_error.body, 1500)
+	append(
+		&agent.notes,
+		fmt.aprintf(
+			"[harness] the API rejected your edited transcript (HTTP {}); the last accepted transcript was restored. Error: {}",
+			api_error.status,
+			detail,
+		),
+	)
+	fields := new_object(1)
+	fields["error"] = json.String(detail)
+	agent_journal(agent, "transcript_revert", fields)
+	save_transcript(agent, true)
+	save_meta(agent)
+	return true
+}
+
+// prune_removed_reasoning 删掉服务端已经丢弃的 reasoning item（input_transformations 里的 removed）。
+@(private)
+prune_removed_reasoning :: proc(agent: ^Agent, entries: []json.Value) {
+	removed := make(map[string]bool, 4)
+	for entry in entries {
+		object, ok := object_of(entry)
+		if !ok || obj_string(object, "type") != "reasoning" || obj_string(object, "action") != "removed" {
+			continue
+		}
+		if id, has_id := string_of(obj_value(object, "id")); has_id && id != "" {
+			removed[id] = true
+		}
+	}
+	if len(removed) == 0 {
+		return
+	}
+	agent.items = filter_removed_reasoning(agent.items[:], removed)
+	if agent.edited_pending && len(agent.edit_tail) > 0 {
+		agent.edit_tail = filter_removed_reasoning(agent.edit_tail[:], removed)
+	}
+}
+
+// filter_removed_reasoning 返回去掉指定 id 的 reasoning item 后的列表。
+@(private)
+filter_removed_reasoning :: proc(items: []json.Value, removed: map[string]bool) -> [dynamic]json.Value {
+	out := make([dynamic]json.Value, 0, len(items))
+	for item in items {
+		object, ok := object_of(item)
+		if ok && obj_string(object, "type") == "reasoning" {
+			if id, has_id := string_of(obj_value(object, "id")); has_id && removed[id] {
+				continue
+			}
+		}
+		append(&out, item)
+	}
+	return out
+}
+
 // --- 循环 ---
 
 // run_turn 调用模型并执行它的工具，直到它不再调用工具为止。
@@ -574,14 +768,28 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			if agent_interrupt_pending(agent) {
 				return Turn_Result{status = STATUS_INTERRUPT}
 			}
+			if revert_rejected_edit(agent, api_error) {
+				continue
+			}
 			return Turn_Result{status = STATUS_ERROR, summary = failure_text(api_error)}
+		}
+		// 服务接受了这次请求，手动编辑的 transcript 也算被接受了。
+		agent.edited_pending = false
+		clear(&agent.edit_tail)
+		response, has_response := object_of(resp)
+		if has_response {
+			if transformations, has_transformations := obj_array(response, "input_transformations"); has_transformations && len(transformations) > 0 {
+				fields := new_object(1)
+				fields["entries"] = transformations
+				agent_journal(agent, "input_transformations", fields)
+				prune_removed_reasoning(agent, transformations[:])
+			}
 		}
 		digest := provider_digest(resp)
 		if !is_blank(digest.thought) {
 			// 思考摘要无论后面有没有工具调用都发出去，宿主要不要显示自己决定。
 			agent_observe(agent, Agent_Event{kind = .Thought, text = digest.thought, turn = agent.meta.turn})
 		}
-		response, has_response := object_of(resp)
 		response_status := ""
 		if has_response {
 			response_status = obj_string(response, "status", "")
@@ -626,7 +834,7 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			)
 		}
 		for item in digest.items {
-			append(&agent.items, item)
+			append_item(agent, item)
 		}
 		if !is_blank(digest.text) {
 			fields := new_object(1)
@@ -645,7 +853,7 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 				return Turn_Result{status = STATUS_INTERRUPT}
 			}
 		}
-		load_transcript_if_edited(agent) // 本轮内通过 bash 改过的 transcript 也要采纳
+		load_transcript_if_edited(agent, mid_turn = true) // 本轮内通过 bash 改过的 transcript 也要采纳
 		line := status_line(agent)
 		if agent.cfg.status_line {
 			append(&agent.notes, line)
@@ -724,7 +932,7 @@ run_tool_call :: proc(agent: ^Agent, call: Tool_Call, index: int) -> (interrupte
 			result = fmt.aprintf("unknown tool {}", name)
 		}
 	}
-	append(&agent.items, provider_tool_result(call.call_id, result))
+	append_item(agent, provider_tool_result(call.call_id, result))
 	agent_observe(agent, Agent_Event{kind = .Tool_End, name = name, text = result})
 	return false
 }
@@ -744,7 +952,7 @@ ask :: proc(agent: ^Agent, text: string) {
 	if len(found) > 0 {
 		notify(agent, fmt.aprintf("[harness] attached {}", strings.join(paths, ", ")))
 	}
-	append(&agent.items, provider_user(text, parts))
+	append_item(agent, provider_user(text, parts))
 
 	fields := new_object(2)
 	fields["text"] = json.String(text)
@@ -773,7 +981,7 @@ submit :: proc(agent: ^Agent, text: string) -> Turn_Result {
 interrupted :: proc(agent: ^Agent) {
 	open := provider_open_calls(agent.items[:])
 	for call_id in open {
-		append(&agent.items, provider_tool_result(call_id, INTERRUPTED_RESULT))
+		append_item(agent, provider_tool_result(call_id, INTERRUPTED_RESULT))
 	}
 	append(&agent.notes, "[harness] the user interrupted the previous turn.")
 	agent_journal(agent, "interrupt", new_object(0))

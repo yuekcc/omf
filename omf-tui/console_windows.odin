@@ -26,9 +26,18 @@ console_ctrl_handler :: proc "system" (ctrl_type: win.DWORD) -> win.BOOL {
 	}
 }
 
+// use_utf8_console 把控制台的输入输出代码页设成 UTF-8。
+// Odin 的字符串本来就是 UTF-8，控制台默认代码页（比如 936）会把中文显示和输入弄成乱码。
+// 没有控制台时调用失败，不影响重定向的输出。
+use_utf8_console :: proc() {
+	_ = win.SetConsoleOutputCP(.UTF8)
+	_ = win.SetConsoleCP(.UTF8)
+}
+
 // install_interrupt_handler 在 Windows 上只靠控制台事件收 Ctrl-C。
 // Windows 的 Ctrl-C 是控制台事件，不走 signal(SIGINT)。
 install_interrupt_handler :: proc() {
+	use_utf8_console()
 	if !bool(win.SetConsoleCtrlHandler(console_ctrl_handler, win.TRUE)) {
 		omf.warn("[omf] cannot install the Ctrl-C handler; Ctrl-C ends the process instead")
 	}
@@ -39,9 +48,11 @@ install_interrupt_handler :: proc() {
 // 新建的控制台只用来收 Ctrl-C，原来的标准句柄会被放回去，输出重定向不受影响。
 ensure_console :: proc() -> bool {
 	if win.GetConsoleWindow() != nil {
+		use_utf8_console()
 		return true
 	}
 	if bool(win.AttachConsole(ATTACH_PARENT_PROCESS)) {
+		use_utf8_console()
 		return true
 	}
 	saved_stdin := win.GetStdHandle(win.STD_INPUT_HANDLE)
@@ -53,5 +64,6 @@ ensure_console :: proc() -> bool {
 	SetStdHandle(win.STD_INPUT_HANDLE, saved_stdin)
 	SetStdHandle(win.STD_OUTPUT_HANDLE, saved_stdout)
 	SetStdHandle(win.STD_ERROR_HANDLE, saved_stderr)
+	use_utf8_console()
 	return true
 }

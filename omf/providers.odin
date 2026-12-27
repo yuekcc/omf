@@ -287,10 +287,14 @@ provider_digest :: proc(resp: json.Value) -> Digest {
 		}
 		switch obj_string(item, "type") {
 		case "message":
-			message := new_object(3)
+			message := new_object(4)
 			message["type"] = json.String("message")
 			role := obj_string(item, "role", "assistant")
 			message["role"] = json.String(role)
+			// phase 是服务给消息标的阶段；重放时带上，不然同一段历史会被当成别的阶段。
+			if phase, has_phase := string_of(obj_value(item, "phase")); has_phase && phase != "" {
+				message["phase"] = json.String(phase)
+			}
 			content := obj_array(item, "content") or_else json.Array(nil)
 			normalized := make([dynamic]json.Value, 0, len(content))
 			for part_value in content {

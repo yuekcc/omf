@@ -24,7 +24,7 @@ odin build omf-tui -out:omf.exe         # 也可以 -o:speed
 odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 ```
 
-默认端点 `http://127.0.0.1:8788/v1`，api_key 默认 `sk-1234`。如果 `api_key_env`（默认 `OPENAI_API_KEY`）指向的环境变量已设置，程序优先使用该环境变量的值。在 Windows 上，如果 `C:\Program Files\Git\bin\bash.exe` 存在，程序用它执行命令。该路径不存在时，程序使用 PATH 中的 `bash` 或 `sh`。`-p` 的参数或位置参数写 `-` 时，程序从标准输入读取任务。
+默认端点 `http://127.0.0.1:8788/v1`，api_key 默认 `sk-1234`。如果 `api_key_env`（默认 `OPENAI_API_KEY`）指向的环境变量已设置，程序优先使用该环境变量的值。Windows 上命令只在 Git Bash 里执行：按 `OMF_BASH` 环境变量、PATH 上 `git` 所在的 Git 安装目录、`ProgramFiles` / `ProgramFiles(x86)` / `LOCALAPPDATA` 的顺序查找 `bash.exe`，PATH 里的 `bash.exe` 也只在不是 WSL 启动器（`System32`、`WindowsApps`）时才用。找不到 Git Bash 时 bash 工具直接报错，不退回 WSL。其它系统用 PATH 上的 `bash` 或 `sh`。`-p` 的参数或位置参数写 `-` 时，程序从标准输入读取任务。
 
 ## 配置
 
@@ -58,6 +58,7 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | `session.odin` | 会话目录、会话级 config.json 与 `$OMF_HOME/config.json`、会话查找 |
 | `skills.odin` | SKILL.md front matter、skills 查找顺序、system prompt 分节、`/skill:名称` 展开 |
 | `tools.odin` | bash 工具定义与执行、超时、输出截断 |
+| `shell.odin`, `shell_*.odin` | 找 Git Bash / POSIX shell、把命令交给 bash、Windows Job Object 结束进程树 |
 | `providers.odin` | Responses API 客户端（libcurl）、item 构造与回复解析、空调用补齐 |
 | `images.odin` | 消息里的图片路径识别、MIME 嗅探、`data:` URL |
 | `json_util.odin`, `util.odin` | JSON 与文件、时间、格式化的小工具 |
@@ -73,7 +74,7 @@ odin build omf-acp -out:omf-acp.exe     # ACP 适配器，由编辑器启动
 | `headless.odin` | headless 开场任务、运行、退出码、`result.md` |
 | `render.odin` | 朴素终端渲染：把 SDK 事件写到 stdout 或 stderr，并去掉控制序列 |
 | `skills_display.odin` | `--skills` 与 `/skills` 的清单，供用户阅读 |
-| `console_windows.odin` | Windows 控制台绑定（`AttachConsole` / `AllocConsole`）与控制台事件处理程序 |
+| `console_windows.odin` | Windows 控制台绑定（`AttachConsole` / `AllocConsole`）、UTF-8 代码页与控制台事件处理程序 |
 | `signal_posix.odin` | POSIX 上的 Ctrl-C 信号处理程序（`core:sys/posix`） |
 | `tests.odin` | TUI 侧的 `@(test)` 小测试：参数解析、渲染清洗、信号处理、headless 续会话 |
 
@@ -150,19 +151,21 @@ ACP 侧的行为：
 | `log/outputs/` | bash 的完整输出（transcript 里过长时中段被截断） |
 | `log/result.md` | headless 运行的最终状态与回复 |
 | `.state/meta.json` | turn、token、状态计数 |
-| `.state/transcript.last_good.json` | 上一次确认可用的 transcript |
+| `.state/transcript.last_good.json` | 上一次被服务接受的 transcript（手动编辑在接受前不改写它） |
 | `.state/last_error.txt` | 断言失败时的诊断 |
 
 ## Skills
 
-一个 skill 就是一个带 `SKILL.md` 的目录，文件开头用 front matter 写 `name:` 和 `description:`（Agent Skills 格式）。查找目录按顺序如下，靠后的同名 skill 覆盖靠前的：
+一个 skill 就是一个带 `SKILL.md` 的目录，文件开头用 front matter 写 `name:` 和 `description:`（Agent Skills 格式）。查找目录按优先级从低到高如下，靠后的同名 skill 覆盖靠前的：
 
 | 目录 | 作用 |
 | --- | --- |
-| `$OMF_HOME/skills/`（默认 `~/.omf/skills`） | 你自己的 |
-| `~/.agents/skills/` | 与其它 agent 共用的 |
+| `~/.agents/skills/` | 与其它 agent 共用的；只在默认 profile（`OMF_HOME` 未设置或就是 `~/.omf`）下读取，自定义 `OMF_HOME` 不读它 |
+| `$OMF_HOME/skills/`（默认 `~/.omf/skills`） | 你自己的，覆盖共享目录里的同名 skill |
 | `<git 根>/.agents/skills/`、`<cwd>/.agents/skills/` | 项目的 |
 | `<git 根>/.omf/skills/`、`<cwd>/.omf/skills/` | 项目的，omf 专用 |
+
+用户主目录本身不作为项目目录加入（`cwd` 或 git 根是 home 时，不会把 `~/.agents/skills` 当项目 skill 再读一遍）。
 
 系统提示词（请求里的 `instructions`）末尾依次拼接以下各节：
 
@@ -174,7 +177,7 @@ ACP 侧的行为：
 
 程序把记忆文件的内容放在 `<append_context path="...">` 里，没有内容的节不出现。把 `"context_files": false` 写入 `config.json` 可以关闭这两节记忆。
 
-带 `disable-model-invocation: true` 的 skill 不会出现在这个块里，但用户仍可以在交互模式里用 `/skill:名称` 调用它。在交互模式里输入 `/skill:名称 参数`，等同于让模型读取这个 skill 的文件并照做。`--skills` 列出找到的 skill 和查找目录。
+带 `disable-model-invocation: true` 的 skill 不会出现在这个块里，但用户仍可以在交互模式里用 `/skill:名称` 调用它。SKILL.md 的头部被扫描上限截断、没看到闭合的 `---` 时，`disable-model-invocation` 可能没读到，这种 skill 也按不允许模型调用处理。在交互模式里输入 `/skill:名称 参数`，等同于让模型读取这个 skill 的文件并照做。`--skills` 列出找到的 skill 和查找目录。
 
 ## 图片
 
@@ -188,7 +191,11 @@ ACP 侧的行为：
 - HTTP 请求使用 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。程序通过 libcurl 的进度回调结束正在等待的请求。
 - 内存：`omf` 里都用默认分配器分配、不逐个释放。`omf-tui` 进程运行时间短。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束后整体释放。空闲会话只保留目录和 id。运行测试时加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
 - Ctrl-C：宿主（`omf-tui`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。在提示符处按 Ctrl-C 只清除当前这一行：tty 上由 lineedit 在 raw 模式里收到 Cancel，离开 raw 后（模型回合运行期间）由信号处理程序触发中断。在 Windows 交互模式下没有控制台时，程序先调用 `AttachConsole` 附加到父进程的控制台。这一步失败时，程序调用 `AllocConsole` 新建控制台，并恢复原来的标准句柄。
-- 终止进程：超时或中断时，`os.process_kill` 只终止 shell 本身。要运行长时间任务时，请自行用 nohup 在后台启动它。请把输出写到日志文件。
+- 终止进程：超时或中断时，Windows 上命令放在 Job Object 里，`TerminateJobObject` 连同子进程一起结束（分配 Job 失败时退回 `taskkill /T`）；POSIX 上 `os.process_kill` 只终止 shell 本身，要运行长时间任务时请自行用 nohup 在后台启动它，并把输出写到日志文件。
+- Windows 上的 bash：命令不作为 `bash -lc` 的参数直接传（Git Bash 会合并引号里的反斜杠），而是放进 `__OMF_COMMAND` 环境变量再 `eval`；超过 30000 个 UTF-16 码元时写临时脚本文件。启动 bash 时设 `CHERE_INVOKING=1`，登录 profile 不会切走 workdir。
+- 手动编辑 transcript：服务接受前不改写 `transcript.last_good.json`；服务拒绝（HTTP 400，或 422 且诊断指向输入内容结构）时恢复上次被接受的版本，接上本轮新加的条目后重试一次。本轮工具执行后只在末尾追加图片的编辑接在本轮输出之后，保持已有 reasoning 的前缀不变。
+- Responses 回复：保留 message 的 `phase`；`input_transformations` 里标为 `removed` 的 reasoning item 从 transcript 中删掉并记入 journal。
+- Windows 文件与终端：原子写改名和读取在文件被其它进程短暂占用时重试；启动时把控制台输入输出代码页设为 UTF-8，避免中文乱码。
 - 崩溃诊断：断言失败或越界访问时，宿主设置的断言处理程序往 `.state/last_error.txt` 写一行诊断。随后程序按默认方式崩溃。
 - 时间：会话 id 和日志时间按本地时区格式化。Windows 上用 `FileTimeToSystemTime` 和 `SystemTimeToTzSpecificLocalTime`，POSIX 上用 `localtime_r`；格式串只支持 `%Y %m %d %H %M %S` 和 `%%`，由 `omf/util.odin` 的 `local_stamp` 拼出来。`meta.json` 的 `t0` 是 Unix 秒。
 - git 根：向上找 `.git`（worktree 的 `.git` 文件也算），不调用 `git rev-parse`。

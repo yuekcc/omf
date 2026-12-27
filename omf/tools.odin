@@ -13,7 +13,7 @@ import "core:time"
 
 // BASH_DESCRIPTION 是 bash 工具给模型的说明。
 @(private)
-BASH_DESCRIPTION :: "Run a bash command (bash -lc) in the workdir from config.json. Returns combined stdout+stderr and the exit code; the shell is killed after timeout_s seconds (default from config.json), so child processes it started may keep running. For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 & then read LOG later."
+BASH_DESCRIPTION :: "Run a bash command (bash -lc) in the workdir from config.json. Returns combined stdout+stderr and the exit code; the shell is killed after timeout_s seconds (default from config.json; on Windows its child processes too). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 & then read LOG later."
 
 // BASH_PARAMETERS 是 bash 工具参数的 JSON Schema，原样写进 system prompt 的 Tools 段。
 @(private)
@@ -135,55 +135,11 @@ timeout_from :: proc(args: json.Object, fallback: int) -> (seconds: int, ok: boo
 	return 0, false
 }
 
-// WINDOWS_GIT_BASH 是 Windows 上默认用的 bash：Git for Windows 自带的那个。
-// 用绝对路径走它，免得 PATH 里先碰到 System32 下的 WSL bash（路径语义不一样）。
-@(private)
-WINDOWS_GIT_BASH :: `C:\Program Files\Git\bin\bash.exe`
-
-// shell_candidates 按顺序列出执行命令要试的 shell。
-// Windows 上 Git Bash 在就用它，否则退回 PATH 里的 bash / sh。
-@(private)
-shell_candidates :: proc() -> []string {
-	shells := make([dynamic]string, 0, 3)
-	when ODIN_OS == .Windows {
-		if os.is_file(WINDOWS_GIT_BASH) {
-			append(&shells, WINDOWS_GIT_BASH)
-		}
-	}
-	append(&shells, "bash", "sh")
-	return shells[:]
-}
-
-// shell_start 起一个 `bash -lc 命令`，输出写进 output_file。
-@(private)
-shell_start :: proc(
-	shell, command, working_dir: string,
-	output_file: ^os.File,
-) -> (os.Process, os.Error) {
-	return os.process_start(
-		os.Process_Desc {
-			working_dir = working_dir,
-			command = {shell, "-lc", command},
-			stdout = output_file,
-			stderr = output_file,
-			stdin = nil,
-		},
-	)
-}
-
 // close_file 关文件；关不掉也没有补救手段，写一句警告就好。
 @(private)
 close_file :: proc(file: ^os.File) {
 	if err := os.close(file); err != nil {
 		warn("[omf] close:", os.error_string(err))
-	}
-}
-
-// kill_process 杀掉进程；杀不掉也没别的办法，写一句警告就好。
-@(private)
-kill_process :: proc(process: os.Process) {
-	if err := os.process_kill(process); err != nil {
-		warn("[omf] process_kill:", os.error_string(err))
 	}
 }
 
@@ -238,6 +194,18 @@ run_bash :: proc(
 	if !make_dirs(working_dir) {
 		return fmt.aprintf("bash: the workdir {} cannot be created; nothing was run", working_dir), false
 	}
+	shell, found := find_bash()
+	if !found {
+		return fmt.aprintf("bash: {}; nothing was run", NO_BASH), false
+	}
+	argv, env, command_file, invocation_ok := shell_invocation(shell, command)
+	if !invocation_ok {
+		return "bash: the command could not be prepared; nothing was run", false
+	}
+	// 长命令写成临时文件；bash 自己会删，这里在启动失败时也能清掉。
+	defer if command_file != "" {
+		os.remove(command_file)
+	}
 	output_file_path := output_path(agent, index)
 	output_file, open_error := os.open(
 		output_file_path,
@@ -256,27 +224,33 @@ run_bash :: proc(
 	os.write_string(output_file, prefix)
 	stopwatch: time.Stopwatch
 	time.stopwatch_start(&stopwatch)
-	process: os.Process
-	started := false
-	for shell in shell_candidates() {
-		start_error: os.Error
-		process, start_error = shell_start(shell, command, working_dir, output_file)
-		if start_error == nil {
-			started = true
-			break
-		}
+	process, start_error := os.process_start(
+		os.Process_Desc {
+			working_dir = working_dir,
+			command = argv,
+			env = env,
+			stdout = output_file,
+			stderr = output_file,
+			stdin = nil,
+		},
+	)
+	if start_error != nil {
+		close_file(output_file)
+		return fmt.aprintf(
+			"bash: cannot start {} ({}); nothing was run",
+			shell,
+			os.error_string(start_error),
+		), false
 	}
-	if !started {
-		os.close(output_file)
-		return "bash: no bash or sh found on this machine", false
-	}
+	job := job_attach(process)
+	defer job_close(job)
 
 	state: os.Process_State
 	killed := false
 	poll := 100 * time.Millisecond
 	for {
 		if agent_interrupt_pending(agent) {
-			kill_process(process)
+			job_kill(process, job)
 			state = reap_process(process)
 			close_file(output_file)
 			return "", true
@@ -289,13 +263,13 @@ run_bash :: proc(
 		if !is_wait_timeout(wait_error) {
 			// 等不到这个进程了：杀掉它，当作超时处理，免得挂在这里。
 			killed = true
-			kill_process(process)
+			job_kill(process, job)
 			state = reap_process(process)
 			break
 		}
 		if time.stopwatch_duration(stopwatch) >= time.Duration(timeout_s) * time.Second {
 			killed = true
-			kill_process(process)
+			job_kill(process, job)
 			state = reap_process(process)
 			break
 		}

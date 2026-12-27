@@ -728,10 +728,12 @@ test_provider_digest_reasoning_summary :: proc(t: ^testing.T) {
 }
 
 // HTTP 桩：按顺序收下每个请求，回一个固定 JSON。
+// statuses 可选，缺省全是 200。
 @(private)
 Fake_Server :: struct {
 	sock:      net.TCP_Socket,
 	responses: []string,
+	statuses:  []int,
 }
 
 @(private)
@@ -772,7 +774,7 @@ serve_fake :: proc(data: rawptr) {
 	server := cast(^Fake_Server)data
 	// 线程自己的临时分配器，别和其它线程共用。
 	context.temp_allocator = context.allocator
-	for response in server.responses {
+	for response, index in server.responses {
 		client, _, accept_error := net.accept_tcp(server.sock)
 		if accept_error != nil {
 			return
@@ -807,8 +809,16 @@ serve_fake :: proc(data: rawptr) {
 				break
 			}
 		}
+		status := 200
+		reason := "OK"
+		if index < len(server.statuses) && server.statuses[index] > 0 {
+			status = server.statuses[index]
+			reason = "Error"
+		}
 		reply := fmt.aprintf(
-			"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+			"HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+			status,
+			reason,
 			len(response),
 			response,
 		)
@@ -930,4 +940,378 @@ test_expand_skill_prefix :: proc(t: ^testing.T) {
 	testing.expect(t, !bare_ok)
 	_, empty_ok := expand_skill(cwd, "/skill:")
 	testing.expect(t, !empty_ok)
+}
+
+// item_text 取消息类 item 的第一段文本，方便检查 transcript 里留下了什么。
+@(private)
+item_text :: proc(item: json.Value) -> string {
+	object, ok := object_of(item)
+	if !ok {
+		return ""
+	}
+	content, has_content := obj_array(object, "content")
+	if !has_content || len(content) == 0 {
+		return ""
+	}
+	part, is_object := object_of(content[0])
+	if !is_object {
+		return ""
+	}
+	return obj_string(part, "text", "")
+}
+
+// 目标：Windows 上命令经环境变量交给 Git Bash，长命令走临时文件，WSL 的启动器不算。
+@(test)
+test_shell_invocation :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		testing.expect(t, is_wsl_launcher(`C:\Windows\System32\bash.exe`))
+		testing.expect(t, is_wsl_launcher("C:/Windows/System32/bash.exe"))
+		testing.expect(t, !is_wsl_launcher(`C:\Program Files\Git\bin\bash.exe`))
+		command := `printf 'a\\b'`
+		argv, env, file, ok := shell_invocation(`C:\Program Files\Git\bin\bash.exe`, command)
+		testing.expect(t, ok)
+		testing.expect_value(t, len(argv), 3)
+		testing.expect_value(t, argv[1], "-lc")
+		testing.expect(t, strings.contains(argv[2], "__OMF_COMMAND"))
+		testing.expect(t, env_has(env, "CHERE_INVOKING"))
+		testing.expect_value(t, file, "")
+		found_command := false
+		expected := strings.concatenate({"__OMF_COMMAND=", command})
+		for entry in env {
+			if entry == expected {
+				found_command = true
+			}
+		}
+		testing.expect(t, found_command)
+
+		long := strings.concatenate({"echo ", strings.repeat("x", 31000)})
+		argv, env, file, ok = shell_invocation(`C:\Program Files\Git\bin\bash.exe`, long)
+		testing.expect(t, ok)
+		testing.expect(t, file != "")
+		defer os.remove(file)
+		testing.expect(t, os.is_file(file))
+		testing.expect(t, !env_has(env, "__OMF_COMMAND"))
+		testing.expect(t, env_has(env, "__OMF_COMMAND_FILE"))
+		if path, found := find_bash(); found {
+			testing.expect(t, !is_wsl_launcher(path))
+		}
+	} else {
+		argv, env, file, ok := shell_invocation("bash", "echo hi")
+		testing.expect(t, ok)
+		testing.expect_value(t, len(argv), 3)
+		testing.expect_value(t, argv[2], "echo hi")
+		testing.expect(t, env == nil)
+		testing.expect_value(t, file, "")
+	}
+}
+
+// 目标：手动编辑还没被服务接受时，save_transcript 不改写 last_good。
+@(test)
+test_edit_pending_keeps_last_good :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-pending-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	agent := agent_new(home, true)
+	agent.cfg = default_config(home, true)
+	append_item(&agent, provider_note("accepted"))
+	testing.expect(t, save_transcript(&agent, true))
+
+	write_transcript_labels(transcript_path(&agent), []string{"edited"})
+	load_transcript_if_edited(&agent)
+	testing.expect(t, agent.edited_pending)
+	testing.expect(t, save_transcript(&agent, true))
+	good_value, good_ok := read_json_file(join_path(agent.state_dir, "transcript.last_good.json"))
+	testing.expect(t, good_ok)
+	good_object, _ := object_of(good_value)
+	good_items, _ := obj_array(good_object, "items")
+	testing.expect_value(t, len(good_items), 1)
+	testing.expect_value(t, item_text(good_items[0]), "accepted")
+
+	// 服务接受后，下一次保存才更新 last_good。
+	agent.edited_pending = false
+	testing.expect(t, save_transcript(&agent, true))
+	good_value, good_ok = read_json_file(join_path(agent.state_dir, "transcript.last_good.json"))
+	testing.expect(t, good_ok)
+	good_object, _ = object_of(good_value)
+	good_items, _ = obj_array(good_object, "items")
+	testing.expect_value(t, item_text(good_items[0]), "edited")
+}
+
+// image_user_item 构造一条只带一张图片的用户消息，模拟模型在 transcript.json 里追加图片。
+@(private)
+image_user_item :: proc() -> json.Value {
+	image := new_object(2)
+	image["type"] = json.String("input_image")
+	image["image_url"] = json.String("data:image/png;base64,AAAA")
+	content := new_array(1)
+	append(&content, object_value(image))
+	message := new_object(3)
+	message["type"] = json.String("message")
+	message["role"] = json.String("user")
+	message["content"] = array_value(content)
+	return object_value(message)
+}
+
+// 目标：本轮工具执行后，只在末尾追加图片的编辑接在本轮输出之后，保持已有前缀不变；
+// 不是图片的编辑仍插在本轮输出之前。
+@(test)
+test_mid_turn_image_edit_follows_output :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-view-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	agent := agent_new(home, true)
+	agent.cfg = default_config(home, true)
+	append_item(&agent, provider_note("prefix"))
+	testing.expect(t, save_transcript(&agent, true))
+	append_item(&agent, provider_note("turn output"))
+
+	document := new_object(1)
+	edited_items := new_array(2)
+	append(&edited_items, provider_note("prefix"))
+	append(&edited_items, image_user_item())
+	document["items"] = array_value(edited_items)
+	_, written := write_json_file(transcript_path(&agent), document)
+	testing.expect(t, written)
+
+	load_transcript_if_edited(&agent, mid_turn = true)
+	testing.expect_value(t, len(agent.items), 3)
+	testing.expect_value(t, item_text(agent.items[0]), "prefix")
+	testing.expect_value(t, item_text(agent.items[1]), "turn output")
+	testing.expect(t, image_message(agent.items[2]))
+
+	// 不是只在末尾追加图片的编辑：仍然接在本轮输出之前。
+	home2 := join_path(temp, fmt.aprintf("omf-view-{}", random_suffix(8)))
+	defer os.remove_all(home2)
+	other := agent_new(home2, true)
+	other.cfg = default_config(home2, true)
+	append_item(&other, provider_note("prefix"))
+	testing.expect(t, save_transcript(&other, true))
+	append_item(&other, provider_note("turn output"))
+	write_transcript_labels(transcript_path(&other), []string{"prefix", "edited"})
+	load_transcript_if_edited(&other, mid_turn = true)
+	testing.expect_value(t, len(other.items), 3)
+	testing.expect_value(t, item_text(other.items[1]), "edited")
+	testing.expect_value(t, item_text(other.items[2]), "turn output")
+}
+
+// 目标：服务拒绝被改过的 transcript 时，恢复上次被接受的版本，并保留本轮新加的消息。
+@(test)
+test_rejected_transcript_edit_restores_last_good :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-revert-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	defer net.close(server_sock)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+	rejected := `{"error":{"message":"invalid input","type":"invalid_request_error"}}`
+	accepted :=
+		`{"id":"r2","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok after revert"}]}]}`
+	responses := [?]string{rejected, accepted}
+	statuses := [?]int{400, 200}
+	server := Fake_Server {
+		sock      = server_sock,
+		responses = responses[:],
+		statuses  = statuses[:],
+	}
+	server_thread := thread.create_and_start_with_data(&server, serve_fake)
+
+	agent := agent_new(home, false)
+	testing.expect(t, !start(&agent))
+	agent.cfg.workdir = workdir
+	agent.cfg.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	agent.cfg.request_timeout_s = 5
+	append_item(&agent, provider_note("accepted baseline"))
+	testing.expect(t, save_transcript(&agent, true))
+	write_transcript_labels(transcript_path(&agent), []string{"edited by hand"})
+
+	result := submit(&agent, "new question")
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+
+	testing.expect_value(t, result.status, STATUS_DONE)
+	testing.expect_value(t, result.summary, "ok after revert")
+	testing.expect_value(t, item_text(agent.items[0]), "accepted baseline")
+	found_question := false
+	found_edited := false
+	for item in agent.items {
+		text := item_text(item)
+		if text == "new question" {
+			found_question = true
+		}
+		if strings.contains(text, "edited by hand") {
+			found_edited = true
+		}
+	}
+	testing.expect(t, found_question)
+	testing.expect(t, !found_edited)
+}
+
+// 目标：服务在 input_transformations 里说丢掉了某条 reasoning 时，transcript 里也删掉它。
+@(test)
+test_run_turn_prunes_removed_reasoning :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-prune-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	defer net.close(server_sock)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+	response :=
+		`{"id":"r","status":"completed","input_transformations":[{"type":"reasoning","action":"removed","id":"rs_old"}],"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
+	responses := [?]string{response}
+	server := Fake_Server{sock = server_sock, responses = responses[:]}
+	server_thread := thread.create_and_start_with_data(&server, serve_fake)
+
+	agent := agent_new(home, false)
+	testing.expect(t, !start(&agent))
+	agent.cfg.workdir = workdir
+	agent.cfg.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	agent.cfg.request_timeout_s = 5
+	reasoning := new_object(2)
+	reasoning["type"] = json.String("reasoning")
+	reasoning["id"] = json.String("rs_old")
+	append_item(&agent, object_value(reasoning))
+	ask(&agent, "hello")
+
+	result := run_turn(&agent)
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+
+	testing.expect_value(t, result.status, STATUS_DONE)
+	found_old := false
+	for item in agent.items {
+		object, ok := object_of(item)
+		if ok && obj_string(object, "type") == "reasoning" && obj_string(object, "id") == "rs_old" {
+			found_old = true
+		}
+	}
+	testing.expect(t, !found_old)
+	journal_text, journal_ok := read_text(join_path(agent.log_dir, "journal.jsonl"))
+	testing.expect(t, journal_ok)
+	testing.expect(t, strings.contains(journal_text, "input_transformations"))
+}
+
+// 目标：provider_digest 保留消息的 phase，重放历史时不丢阶段。
+@(test)
+test_provider_digest_keeps_message_phase :: proc(t: ^testing.T) {
+	response :=
+		`{"status":"completed","output":[{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}]}`
+	value, parse_error := json.parse_string(response, .JSON5, true)
+	testing.expect_value(t, parse_error, json.Error.None)
+	digest := provider_digest(value)
+	message, _ := object_of(digest.items[0])
+	testing.expect_value(t, obj_string(message, "phase", ""), "final_answer")
+}
+
+// 目标：SKILL.md 的头部被扫描上限截断、没有闭合的 --- 时，不能相信 disable-model-invocation 没写。
+@(test)
+test_skill_incomplete_header_hides_from_model :: proc(t: ^testing.T) {
+	meta, complete := parse_header("---\nname: a\n")
+	testing.expect(t, !complete)
+	testing.expect_value(t, meta["name"], "a")
+	_, complete = parse_header("---\nname: a\n---\nbody")
+	testing.expect(t, complete)
+
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	cwd := join_path(temp, fmt.aprintf("omf-skill-{}", random_suffix(8)))
+	defer os.remove_all(cwd)
+	skill_dir := join_path(cwd, ".omf", "skills", "broken-skill")
+	testing.expect(t, make_dirs(skill_dir))
+	body := strings.concatenate(
+		{"---\nname: broken-skill\ndescription: ", strings.repeat("x", 9000), "\n"},
+	)
+	testing.expect(t, write_text(join_path(skill_dir, "SKILL.md"), body))
+	found := false
+	for skill in skills_list(cwd) {
+		if skill.name == "broken-skill" {
+			found = true
+			testing.expect(t, !skill.model_invocation)
+		}
+	}
+	testing.expect(t, found)
+}
+
+// 目标：共享的 ~/.agents/skills 只在默认 profile 下读取；用户主目录本身不作为项目目录重复加入。
+@(test)
+test_shared_skills_dir_profile_isolation :: proc(t: ^testing.T) {
+	home, ok := user_home()
+	testing.expect(t, ok)
+	dir, shared := shared_skills_dir(join_path(home, HOME_DIR_NAME))
+	testing.expect(t, shared)
+	testing.expect(t, strings.has_suffix(dir, "skills"))
+	_, isolated := shared_skills_dir(join_path(home, "omf-custom-profile"))
+	testing.expect(t, !isolated)
+	count := 0
+	for candidate in skill_dirs(home) {
+		if equal_path(candidate, join_path(home, ".agents", "skills")) {
+			count += 1
+		}
+	}
+	testing.expect(t, count <= 1)
+}
+
+// 目标：bash 工具经环境变量把命令交给 Git Bash，引号里的两个反斜杠不被合并。
+@(test)
+test_run_bash_keeps_backslashes :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-bash-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+	agent := agent_new(home, false)
+	agent.cfg = default_config(workdir, false)
+	agent.cfg.bash_timeout_s = 10
+	args_value, parse_error := json.parse_string(
+		`{"command": "printf '%s' 'a\\\\b'"}`,
+		.JSON5,
+		true,
+	)
+	testing.expect_value(t, parse_error, json.Error.None)
+	result, was_interrupted := run_bash(&agent, args_value, 1)
+	testing.expect(t, !was_interrupted)
+	testing.expect(t, strings.contains(result, `a\\b`))
+}
+
+// 目标：Windows 上超时结束时，命令启动的子进程也一起结束（Job Object）。
+@(test)
+test_windows_bash_kills_child_processes :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		temp, _ := os.temp_directory(context.allocator)
+		home := join_path(temp, fmt.aprintf("omf-tree-{}", random_suffix(8)))
+		defer os.remove_all(home)
+		workdir := join_path(home, "work")
+		make_dirs(workdir)
+		agent := agent_new(home, false)
+		agent.cfg = default_config(workdir, false)
+		agent.cfg.bash_timeout_s = 10
+		args_value, _ := json.parse_string(
+			`{"command": "(sleep 2; echo alive > child.txt) & wait", "timeout_s": 1}`,
+			.JSON5,
+			true,
+		)
+		run_bash(&agent, args_value, 1)
+		time.sleep(2600 * time.Millisecond)
+		testing.expect(t, !os.is_file(join_path(workdir, "child.txt")))
+	}
 }
