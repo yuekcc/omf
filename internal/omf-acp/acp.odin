@@ -715,11 +715,11 @@ parse_cli :: proc(argv: []string) -> (run_server: bool, exit_code: int) {
 		return false, 0
 	}
 	if len(raw.model) > 0 {
-		flag_model = raw.model[0]
+		flag_model = raw.model[len(raw.model) - 1]
 		flag_has_model = true
 	}
 	if len(raw.api_base) > 0 {
-		flag_api_base = raw.api_base[0]
+		flag_api_base = raw.api_base[len(raw.api_base) - 1]
 		flag_has_api_base = true
 	}
 	return true, 0

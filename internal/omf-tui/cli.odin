@@ -74,12 +74,12 @@ Raw_Args :: struct {
 	show_version:  bool            `args:"name=version"`,
 }
 
-// first_value 取单值选项的第一次赋值；没有给过这个选项时返回 false。
-first_value :: proc(values: [dynamic]string) -> (string, bool) {
+// last_value 取单值选项的最后一个赋值；没有给过这个选项时返回 false。
+last_value :: proc(values: [dynamic]string) -> (string, bool) {
 	if len(values) == 0 {
 		return "", false
 	}
-	return values[0], true
+	return values[len(values) - 1], true
 }
 
 // parse_args 用 core:flags 的 Unix 风格解析命令行参数；出错时返回 false（调用方退 2）。
@@ -113,12 +113,12 @@ parse_args :: proc(argv: []string) -> (Args, bool) {
 		list_skills   = raw.list_skills,
 		show_version  = raw.show_version,
 	}
-	args.task, args.has_task = first_value(raw.task)
-	args.print_task, args.has_print_task = first_value(raw.print_task)
-	args.resume, args.has_resume = first_value(raw.resume)
-	args.model, args.has_model = first_value(raw.model)
-	args.api_base, args.has_api_base = first_value(raw.api_base)
-	args.workdir, args.has_workdir = first_value(raw.workdir)
+	args.task, args.has_task = last_value(raw.task)
+	args.print_task, args.has_print_task = last_value(raw.print_task)
+	args.resume, args.has_resume = last_value(raw.resume)
+	args.model, args.has_model = last_value(raw.model)
+	args.api_base, args.has_api_base = last_value(raw.api_base)
+	args.workdir, args.has_workdir = last_value(raw.workdir)
 	return args, true
 }
 

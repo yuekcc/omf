@@ -65,6 +65,10 @@ test_parse_args :: proc(t: ^testing.T) {
 
 	_, empty_value := parse_args([]string{"-p", ""})
 	testing.expect(t, !empty_value)
+
+	args, ok = parse_args([]string{"--model", "a", "--model", "b"})
+	testing.expect(t, ok)
+	testing.expect_value(t, args.model, "b")
 }
 
 @(test)
