@@ -733,9 +733,10 @@ test_provider_digest_reasoning_summary :: proc(t: ^testing.T) {
 // statuses 可选，缺省全是 200。
 @(private)
 Fake_Server :: struct {
-	sock:      net.TCP_Socket,
-	responses: []string,
-	statuses:  []int,
+	sock:          net.TCP_Socket,
+	responses:     []string,
+	statuses:      []int,
+	content_types: []string,
 }
 
 @(private)
@@ -817,10 +818,15 @@ serve_fake :: proc(data: rawptr) {
 			status = server.statuses[index]
 			reason = "Error"
 		}
+		content_type := "application/json"
+		if index < len(server.content_types) && len(server.content_types[index]) > 0 {
+			content_type = server.content_types[index]
+		}
 		reply := fmt.aprintf(
-			"HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+			"HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
 			status,
 			reason,
+			content_type,
 			len(response),
 			response,
 		)
@@ -877,6 +883,128 @@ test_run_turn_tool_loop :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, found_output)
+}
+
+Event_Log :: struct {
+	delta_reply: [dynamic]u8,
+	reply:       string,
+	reply_count: int,
+}
+
+@(private)
+record_agent_events :: proc(user_data: rawptr, event: Agent_Event) {
+	log := cast(^Event_Log)user_data
+	#partial switch event.kind {
+	case .Reply_Delta:
+		append(&log.delta_reply, ..transmute([]u8)event.text)
+	case .Reply:
+		log.reply = event.text
+		log.reply_count += 1
+	}
+}
+
+// 目标：SSE 回复边收边发 Reply_Delta，最终回复通过 Reply 发出，结果和普通 JSON 一样。
+@(test)
+test_streaming_sse_reply :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-sse-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	defer net.close(server_sock)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+
+	stream := "event: response.created\n" +
+		"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\",\"output\":[]}}\n\n" +
+		"event: response.output_item.added\n" +
+		"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hel\"}\n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"lo\"}\n\n" +
+		"event: response.completed\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n"
+	responses := [?]string{stream}
+	content_types := [?]string{"text/event-stream"}
+	server := Fake_Server {
+		sock          = server_sock,
+		responses     = responses[:],
+		content_types = content_types[:],
+	}
+	server_thread := thread.create_and_start_with_data(&server, serve_fake)
+
+	agent := agent_new(home, false)
+	testing.expect(t, !start(&agent))
+	agent.cfg.workdir = workdir
+	agent.cfg.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	agent.cfg.request_timeout_s = 5
+	log := Event_Log{delta_reply = make([dynamic]u8, 0, 16)}
+	agent_on_event(&agent, record_agent_events, &log)
+	ask(&agent, "say hi")
+	result := run_turn(&agent)
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+
+	testing.expect_value(t, result.status, STATUS_DONE)
+	testing.expect_value(t, result.summary, "hello")
+	testing.expect_value(t, string(log.delta_reply[:]), "hello")
+	testing.expect_value(t, log.reply_count, 1)
+	testing.expect_value(t, log.reply, "hello")
+}
+
+Delta_Log :: struct {
+	reply:   [dynamic]u8,
+	thought: [dynamic]u8,
+}
+
+@(private)
+record_deltas :: proc(user_data: rawptr, kind: Delta_Kind, text: string) {
+	log := cast(^Delta_Log)user_data
+	if kind == .Reply {
+		append(&log.reply, ..transmute([]u8)text)
+	} else {
+		append(&log.thought, ..transmute([]u8)text)
+	}
+}
+
+// 目标：SSE 解析器能处理任意切分的字节、思考增量和终结事件。
+@(test)
+test_sse_parser_chunks :: proc(t: ^testing.T) {
+	stream := "event: response.reasoning_summary_text.delta\n" +
+		"data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"先看\"}\n\n" +
+		": keepalive\n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n" +
+		"event: response.completed\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+	log := Delta_Log {
+		reply   = make([dynamic]u8, 0, 16),
+		thought = make([dynamic]u8, 0, 16),
+	}
+	state: SSE_State
+	sse_init(&state, record_deltas, &log)
+	bytes := transmute([]u8)stream
+	step := 7
+	for start := 0; start < len(bytes); start += step {
+		end := min(start + step, len(bytes))
+		sse_feed(&state, bytes[start:end])
+	}
+	final, api_error, ok := sse_result(&state, 200, stream)
+	testing.expect(t, ok)
+	testing.expect_value(t, api_error.status, 0)
+	testing.expect_value(t, string(log.thought[:]), "先看")
+	testing.expect_value(t, string(log.reply[:]), "ok")
+	object, is_object := object_of(final)
+	testing.expect(t, is_object)
+	testing.expect_value(t, obj_string(object, "status", ""), "completed")
 }
 
 // 目标：连续 3 次 incomplete 响应会以错误结束，不会无限重试。

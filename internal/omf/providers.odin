@@ -1,7 +1,8 @@
-// 唯一的模型接口：OpenAI Responses API，用 libcurl（Odin 的 vendor:curl）发一个普通 JSON 请求。
+// 唯一的模型接口：OpenAI Responses API，用 libcurl（Odin 的 vendor:curl）发请求。
 //
 // transcript 保留 API 自己的 item 格式，所以模型在 transcript.json 里看到和改的就是发出去的东西。
-// 不流式、不重试：一个请求一个回复。
+// 请求带 stream:true。服务支持 SSE 时边收边把增量交给回调，服务直接回 JSON 时照常解析。
+// 不重试：一个请求一个回复。
 package omf
 
 import "base:intrinsics"
@@ -108,19 +109,303 @@ provider_sendable :: proc(items: []json.Value) -> [dynamic]json.Value {
 }
 
 // Curl_Sink 收集响应体。libcurl 的回调没有 Odin 的 context，所以回调里要用默认 context。
+// Delta_Kind 是流式回复里逐步到达的文本种类。
 @(private)
-Curl_Sink :: struct {
-	buffer: [dynamic]u8,
+Delta_Kind :: enum {
+	Reply,
+	Thought,
 }
 
-// curl_write_cb 把收到的字节追加到 Curl_Sink。
+// Delta_Handler 接收流式增量；text 只在本次调用内有效。
+@(private)
+Delta_Handler :: #type proc(user_data: rawptr, kind: Delta_Kind, text: string)
+
+@(private)
+SSE_Mode :: enum {
+	Detect,
+	JSON,
+	SSE,
+}
+
+// SSE_State 解析一次请求的流式响应。
+// 收到 response.completed 之类的终结事件时留下完整 response 对象供上层沿用非流式解析。
+@(private)
+SSE_State :: struct {
+	ctx:          runtime.Context,
+	mode:         SSE_Mode,
+	line:         [dynamic]u8,
+	data:         [dynamic]u8,
+	event_name:   string,
+	has_data:     bool,
+	final:        json.Value,
+	has_final:    bool,
+	items:        [dynamic]json.Value,
+	indexes:      [dynamic]int,
+	has_error:    bool,
+	error_text:   string,
+	on_delta:     Delta_Handler,
+	delta_data:   rawptr,
+}
+
+@(private)
+Curl_Sink :: struct {
+	buffer:    [dynamic]u8,
+	stream:    ^SSE_State,
+	interrupt: ^u32,
+}
+
+// curl_write_cb 把收到的字节追加到 Curl_Sink，并交给流式解析器。
 @(private)
 curl_write_cb :: proc "c" (buffer: [^]byte, size, count: c.size_t, userdata: rawptr) -> c.size_t {
 	context = runtime.default_context()
 	sink := cast(^Curl_Sink)userdata
+	if sink.interrupt != nil && intrinsics.atomic_load(sink.interrupt) != 0 {
+		return 0
+	}
 	total := int(size * count)
 	append(&sink.buffer, ..buffer[0:total])
+	if sink.stream != nil {
+		sse_feed(sink.stream, buffer[0:total])
+	}
 	return c.size_t(total)
+}
+
+@(private)
+sse_init :: proc(state: ^SSE_State, on_delta: Delta_Handler, delta_data: rawptr) {
+	state^ = SSE_State {
+		ctx        = context,
+		line       = make([dynamic]u8, 0, 256),
+		data       = make([dynamic]u8, 0, 1024),
+		items      = make([dynamic]json.Value, 0, 4),
+		indexes    = make([dynamic]int, 0, 4),
+		on_delta   = on_delta,
+		delta_data = delta_data,
+	}
+}
+
+// sse_feed 接收任意切分的响应字节。第一段按开头字符区分 SSE 和普通 JSON。
+@(private)
+sse_feed :: proc(state: ^SSE_State, bytes: []u8) {
+	saved := context
+	context = state.ctx
+	defer context = saved
+
+	if state.mode == .JSON {
+		return
+	}
+	if state.mode == .Detect {
+		for b in bytes {
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				continue
+			}
+			if b == '{' || b == '[' {
+				state.mode = .JSON
+				return
+			}
+			state.mode = .SSE
+			break
+		}
+		if state.mode != .SSE {
+			return
+		}
+	}
+	start := 0
+	for i in 0 ..< len(bytes) {
+		if bytes[i] != '\n' {
+			continue
+		}
+		append(&state.line, ..bytes[start:i])
+		line := string(state.line[:])
+		if strings.has_suffix(line, "\r") {
+			line = line[:len(line) - 1]
+		}
+		sse_line(state, line)
+		clear(&state.line)
+		start = i + 1
+	}
+	if start < len(bytes) {
+		append(&state.line, ..bytes[start:])
+	}
+}
+
+@(private)
+sse_line :: proc(state: ^SSE_State, line: string) {
+	if len(line) == 0 {
+		sse_dispatch(state)
+		return
+	}
+	if line[0] == ':' {
+		return
+	}
+	field := line
+	value := ""
+	colon := strings.index_byte(line, ':')
+	if colon >= 0 {
+		field = line[:colon]
+		value = line[colon + 1:]
+		if len(value) > 0 && value[0] == ' ' {
+			value = value[1:]
+		}
+	}
+	switch field {
+	case "data":
+		if state.has_data {
+			append(&state.data, '\n')
+		}
+		append(&state.data, ..transmute([]u8)value)
+		state.has_data = true
+	case "event":
+		if len(state.event_name) > 0 {
+			delete(state.event_name, state.ctx.allocator)
+		}
+		state.event_name = strings.clone(value, state.ctx.allocator)
+	}
+}
+
+@(private)
+sse_dispatch :: proc(state: ^SSE_State) {
+	event_name := state.event_name
+	state.event_name = ""
+	defer if len(event_name) > 0 {
+		delete(event_name, state.ctx.allocator)
+	}
+	if !state.has_data {
+		return
+	}
+	event := strings.trim_space(string(state.data[:]))
+	state.has_data = false
+	clear(&state.data)
+	if len(event) == 0 || event == "[DONE]" {
+		return
+	}
+	value, parse_error := json.parse_string(event, .JSON5, true, state.ctx.allocator)
+	if parse_error != nil {
+		if !state.has_error {
+			state.has_error = true
+			state.error_text = fmt.aprintf(
+				"cannot parse a stream event: {}",
+				head_of(event, 200),
+				allocator = state.ctx.allocator,
+			)
+		}
+		return
+	}
+	object, is_object := object_of(value)
+	if !is_object {
+		return
+	}
+	kind := obj_string(object, "type", event_name)
+	switch kind {
+	case "response.output_text.delta":
+		delta := obj_string(object, "delta", "")
+		if len(delta) > 0 && state.on_delta != nil {
+			state.on_delta(state.delta_data, .Reply, delta)
+		}
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		delta := obj_string(object, "delta", "")
+		if len(delta) > 0 && state.on_delta != nil {
+			state.on_delta(state.delta_data, .Thought, delta)
+		}
+	case "response.output_item.done":
+		if item, has_item := obj_get(object, "item"); has_item {
+			index := 0
+			if index_value, has_index := obj_get(object, "output_index"); has_index {
+				parsed, ok := int_of(index_value)
+				if ok {
+					index = int(parsed)
+				}
+			}
+			sse_store_item(state, index, item)
+		}
+	case "response.completed", "response.incomplete", "response.failed":
+		if response, has_response := obj_object(object, "response"); has_response {
+			state.final = object_value(response)
+			state.has_final = true
+		}
+	case "error":
+		message := obj_string(object, "message", "")
+		if message == "" {
+			if inner, has_inner := obj_object(object, "error"); has_inner {
+				message = obj_string(inner, "message", "")
+			}
+		}
+		if message == "" {
+			encoded := json_compact(value)
+			if encoded != nil {
+				message = string(encoded)
+			}
+		}
+		state.has_error = true
+		state.error_text = message
+	}
+}
+
+@(private)
+sse_store_item :: proc(state: ^SSE_State, index: int, item: json.Value) {
+	for existing, i in state.indexes {
+		if existing == index {
+			state.items[i] = item
+			return
+		}
+	}
+	append(&state.indexes, index)
+	append(&state.items, item)
+}
+
+// sse_result 把流式解析结果整理成和普通响应一样的 json.Value。
+@(private)
+sse_result :: proc(state: ^SSE_State, http_code: int, raw: string) -> (json.Value, Api_Error, bool) {
+	if http_code >= 400 {
+		return nil, Api_Error{http_code, repair_utf8(raw)}, false
+	}
+	if state.mode == .JSON || state.mode == .Detect {
+		return parse_response(http_code, raw)
+	}
+	if state.has_error {
+		return nil, Api_Error{0, state.error_text}, false
+	}
+	if state.has_final {
+		if response, ok := object_of(state.final); ok {
+			if !obj_is_null(response, "error") {
+				encoded := json_compact(obj_value(response, "error"))
+				message := "the model stream failed"
+				if encoded != nil && string(encoded) != "null" {
+					message = string(encoded)
+				}
+				return nil, Api_Error{0, message}, false
+			}
+			if obj_string(response, "status", "") == "failed" {
+				return nil, Api_Error{0, "the model stream failed"}, false
+			}
+		}
+		return state.final, Api_Error{}, true
+	}
+	if len(state.items) == 0 {
+		return nil, Api_Error{0, "the model stream ended without a final response"}, false
+	}
+	output := new_array(len(state.items))
+	used := make([]bool, len(state.items), context.allocator)
+	defer delete(used)
+	for _ in 0 ..< len(state.items) {
+		pick := -1
+		for index, i in state.indexes {
+			if used[i] {
+				continue
+			}
+			if pick < 0 || index < state.indexes[pick] {
+				pick = i
+			}
+		}
+		if pick < 0 {
+			break
+		}
+		used[pick] = true
+		append(&output, state.items[pick])
+	}
+	response := new_object(2)
+	response["status"] = json.String("completed")
+	response["output"] = array_value(output)
+	return object_value(response), Api_Error{}, true
 }
 
 // curl_progress_cb 让宿主的中断请求能打断一个正在等待的请求。
@@ -162,7 +447,7 @@ provider_body :: proc(
 	body["instructions"] = json.String(instructions)
 	body["tools"] = json.Value(tools)
 	body["store"] = json.Boolean(false)
-	body["stream"] = json.Boolean(false)
+	body["stream"] = json.Boolean(true)
 	if config.reasoning_effort != "" {
 		reasoning := new_object(1)
 		reasoning["effort"] = json.String(config.reasoning_effort)
@@ -211,6 +496,8 @@ provider_call :: proc(
 	instructions: string,
 	token: string,
 	interrupt: ^u32 = nil,
+	on_delta: Delta_Handler = nil,
+	delta_data: rawptr = nil,
 ) -> (json.Value, Api_Error, bool) {
 	body := provider_body(config, items, tools, instructions)
 	payload := json_compact(body)
@@ -230,8 +517,12 @@ provider_call :: proc(
 		headers = curl.slist_append(headers, strings.clone_to_cstring(authorization))
 	}
 
+	stream: SSE_State
+	sse_init(&stream, on_delta, delta_data)
 	sink := Curl_Sink {
-		buffer = make([dynamic]u8, 0, 64 * 1024),
+		buffer    = make([dynamic]u8, 0, 64 * 1024),
+		stream    = &stream,
+		interrupt = interrupt,
 	}
 	handle := curl.easy_init()
 	if handle == nil {
@@ -265,7 +556,7 @@ provider_call :: proc(
 
 	http_code: c.long
 	curl.easy_getinfo(handle, .RESPONSE_CODE, &http_code)
-	return parse_response(int(http_code), string(sink.buffer[:]))
+	return sse_result(&stream, int(http_code), string(sink.buffer[:]))
 }
 
 // parse_response 把 HTTP 状态码和响应体变成回复对象、错误和是否成功。

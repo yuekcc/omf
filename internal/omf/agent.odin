@@ -65,7 +65,9 @@ Event_Kind :: enum {
 	Tool_Start,
 	Tool_End,
 	Thought,
+	Thought_Delta,
 	Reply,
+	Reply_Delta,
 	Notice,
 	Error,
 }
@@ -603,6 +605,17 @@ credentials :: proc(agent: ^Agent) -> string {
 	return agent.cfg.api_key
 }
 
+// provider_delta 把模型请求里的流式增量转成事件。
+@(private)
+provider_delta :: proc(user_data: rawptr, kind: Delta_Kind, text: string) {
+	agent := cast(^Agent)user_data
+	event_kind: Event_Kind = .Reply_Delta
+	if kind == .Thought {
+		event_kind = .Thought_Delta
+	}
+	agent_observe(agent, Agent_Event{kind = event_kind, text = text, turn = agent.meta.turn})
+}
+
 // call_model 发一次请求，并把 token 记账。
 @(private)
 call_model :: proc(agent: ^Agent) -> (json.Value, Api_Error, bool) {
@@ -614,6 +627,8 @@ call_model :: proc(agent: ^Agent) -> (json.Value, Api_Error, bool) {
 		agent.prompt,
 		credentials(agent),
 		&agent.interrupt,
+		provider_delta,
+		agent,
 	)
 	if !ok {
 		return resp, api_error, false
@@ -919,10 +934,8 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			fields := new_object(1)
 			fields["text"] = json.String(digest.text)
 			agent_journal(agent, "assistant", fields)
-			if len(digest.calls) > 0 {
-				// 有工具要跑时，助手这句话是跑工具之前的解说。
-				agent_observe(agent, Agent_Event{kind = .Reply, text = digest.text})
-			}
+			// 回复的全文总是通过 Reply 发出；流式期间的增量另走 Reply_Delta。
+			agent_observe(agent, Agent_Event{kind = .Reply, text = digest.text})
 		}
 		if len(digest.calls) > 0 {
 			// 调用先写进磁盘，再开始执行。

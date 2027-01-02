@@ -28,10 +28,18 @@ Ui_Event_Kind :: enum {
 	tool_start,
 	tool_end,
 	thought,
+	thought_delta,
 	reply,
+	reply_delta,
 	notice,
 	error,
 	turn_done,
+}
+
+Live_Kind :: enum {
+	none,
+	reply,
+	thought,
 }
 
 Ui_Event :: struct {
@@ -79,6 +87,10 @@ App :: struct {
 	current_tool_name:  string,
 	current_tool_command: string,
 	current_tool_start_ms: i64,
+	live_kind:          Live_Kind,
+	live_mark:          int,
+	live_text:          [dynamic]u8,
+	live_dirty:         bool,
 	last_size:          tui.Size,
 	frame_arena:        mem.Dynamic_Arena,
 }
@@ -125,6 +137,10 @@ app_init :: proc(app: ^App, agent: ^omf.Agent) {
 	app.current_tool_id = ""
 	app.current_tool_name = ""
 	app.current_tool_command = ""
+	app.live_kind = .none
+	app.live_mark = -1
+	app.live_text = make([dynamic]u8, 0, 1024, app.allocator)
+	app.live_dirty = false
 	app.last_size = tui.term_size()
 	app.dirty = true
 	app.quit = false
@@ -158,6 +174,7 @@ app_destroy :: proc(app: ^App) {
 	app_free_events(&app.pump_buffer, app.allocator)
 	delete(app.pending_events)
 	delete(app.pump_buffer)
+	delete(app.live_text)
 	tui.decoder_destroy(&app.decoder)
 	tui.search_state_destroy(&app.search)
 	tui.editor_destroy(&app.editor)
@@ -203,8 +220,12 @@ worker_event_handler :: proc(user_data: rawptr, event: omf.Agent_Event) {
 		ev.kind = .tool_end
 	case .Thought:
 		ev.kind = .thought
+	case .Thought_Delta:
+		ev.kind = .thought_delta
 	case .Reply:
 		ev.kind = .reply
+	case .Reply_Delta:
+		ev.kind = .reply_delta
 	case .Notice:
 		ev.kind = .notice
 	case .Error:
@@ -255,6 +276,9 @@ app_pump_events :: proc(app: ^App) {
 		ev := &app.pump_buffer[i]
 		app_process_ui_event(app, ev)
 	}
+	if app.live_dirty {
+		app_live_render(app)
+	}
 	app_free_events(&app.pump_buffer, app.allocator)
 }
 
@@ -300,29 +324,127 @@ app_set_loader_phase :: proc(app: ^App, phase: Loader_Phase, detail: string) {
 app_process_ui_event :: proc(app: ^App, ev: ^Ui_Event) {
 	switch ev.kind {
 	case .model_call:
+		app_live_finish(app)
 		app_set_loader_phase(app, .thinking, "")
 	case .thought:
-		text := ev.text
-		truncated := false
-		if len(text) > THINKING_PREVIEW_BYTES {
-			text = tui.utf8_prefix_max_bytes(text, THINKING_PREVIEW_BYTES)
-			truncated = true
+		app_finish_thought(app, ev.text)
+	case .thought_delta:
+		app_live_append(app, .thought, ev.text)
+		if app.turn_active {
+			app_set_loader_phase(app, .streaming, "")
 		}
-		conv_append_thinking(&app.view, app.theme, text, truncated)
-		app.dirty = true
 	case .reply:
-		app_append_assistant_markdown(app, ev.text)
+		app_finish_reply(app, ev.text)
+	case .reply_delta:
+		app_live_append(app, .reply, ev.text)
+		if app.turn_active {
+			app_set_loader_phase(app, .streaming, "")
+		}
 	case .tool_start:
+		app_live_finish(app)
 		app_handle_tool_start(app, ev)
 	case .tool_end:
+		app_live_finish(app)
 		app_handle_tool_end(app, ev)
 	case .notice:
+		app_live_finish(app)
 		app_append_plain(app, ev.text)
 	case .error:
+		app_live_finish(app)
 		app_append_error(app, ev.text)
 	case .turn_done:
+		app_live_finish(app)
 		app_finish_turn(app, ev)
 	}
+}
+
+// --- 流式输出 ---
+
+app_live_reset :: proc(app: ^App) {
+	clear(&app.live_text)
+	app.live_kind = .none
+	app.live_mark = -1
+	app.live_dirty = false
+}
+
+app_live_append :: proc(app: ^App, kind: Live_Kind, text: string) {
+	if len(text) == 0 {
+		return
+	}
+	if app.live_kind != kind {
+		app_live_finish(app)
+		app.live_kind = kind
+		app.live_mark = -1
+		app.live_dirty = false
+		clear(&app.live_text)
+	}
+	append(&app.live_text, ..transmute([]u8)text)
+	app.live_dirty = true
+}
+
+app_live_render :: proc(app: ^App) {
+	if app.live_kind == .none {
+		return
+	}
+	if app.live_mark < 0 || app.live_mark < app.view.first_id {
+		app.live_mark = tui.conv_end(&app.view)
+	}
+	tui.conv_rewind(&app.view, app.live_mark)
+	text := string(app.live_text[:])
+	switch app.live_kind {
+	case .reply:
+		app_append_markdown_text(app, text)
+	case .thought:
+		app_render_thinking(app, text)
+	case .none:
+	}
+	app.live_dirty = false
+	app.dirty = true
+}
+
+app_live_finish :: proc(app: ^App) {
+	if app.live_kind == .none {
+		return
+	}
+	if app.live_dirty {
+		app_live_render(app)
+	}
+	app_live_reset(app)
+}
+
+app_finish_reply :: proc(app: ^App, text: string) {
+	if app.live_kind == .reply {
+		if app.live_mark >= 0 && app.live_mark >= app.view.first_id {
+			tui.conv_rewind(&app.view, app.live_mark)
+		}
+		app_live_reset(app)
+	} else {
+		app_live_finish(app)
+	}
+	app_append_assistant_markdown(app, text)
+}
+
+app_finish_thought :: proc(app: ^App, text: string) {
+	if app.live_kind == .thought {
+		if app.live_mark >= 0 && app.live_mark >= app.view.first_id {
+			tui.conv_rewind(&app.view, app.live_mark)
+		}
+		app_live_reset(app)
+	} else {
+		app_live_finish(app)
+	}
+	app_render_thinking(app, text)
+	app.dirty = true
+}
+
+app_render_thinking :: proc(app: ^App, text: string) {
+	preview := text
+	truncated := false
+	if len(preview) > THINKING_PREVIEW_BYTES {
+		preview = tui.utf8_prefix_max_bytes(preview, THINKING_PREVIEW_BYTES)
+		truncated = true
+	}
+	conv_append_thinking(&app.view, app.theme, preview, truncated)
 }
 
 app_handle_tool_start :: proc(app: ^App, ev: ^Ui_Event) {
@@ -425,9 +547,7 @@ app_finish_turn :: proc(app: ^App, ev: ^Ui_Event) {
 	case omf.STATUS_ERROR, omf.STATUS_CONTEXT_FULL:
 		app_append_error(app, ev.summary)
 	case omf.STATUS_DONE, omf.STATUS_REPLIED:
-		if len(ev.summary) > 0 {
-			app_append_assistant_markdown(app, ev.summary)
-		}
+		// 最终回复由 Reply 事件写入，这里不再重复追加。
 	case:
 		if len(ev.summary) > 0 {
 			msg := fmt.aprintf("[harness] {}", ev.summary, allocator = app.allocator)
@@ -465,6 +585,14 @@ app_append_assistant_markdown :: proc(app: ^App, text: string) {
 	if len(strings.trim_space(text)) == 0 {
 		return
 	}
+	app_append_markdown_text(app, text)
+	app.dirty = true
+}
+
+app_append_markdown_text :: proc(app: ^App, text: string) {
+	if len(strings.trim_space(text)) == 0 {
+		return
+	}
 	width := max(1, tui.term_size().col - 1)
 	rendered := tui.markdown_render_alloc(app.allocator, app.theme, text, width, false)
 	if len(rendered) > 0 {
@@ -472,7 +600,6 @@ app_append_assistant_markdown :: proc(app: ^App, text: string) {
 		tui.conv_append_text(&app.view, "\n")
 	}
 	delete(rendered, app.allocator)
-	app.dirty = true
 }
 
 app_start_turn :: proc(app: ^App, req: Turn_Request) {

@@ -35,6 +35,8 @@ Session :: struct {
 	cancel_requested:     u32,
 	tool_seq:             int,
 	current_tool_call_id: string,
+	reply_streamed:       bool,
+	thought_streamed:     bool,
 }
 
 // active_session_dir 是当前线程正在跑的会话目录，断言失败时用它写 last_error.txt。
@@ -376,9 +378,23 @@ acp_event_handler :: proc(user_data: rawptr, event: omf.Agent_Event) {
 		}
 		send_update(session, update)
 		session.current_tool_call_id = ""
-	case .Thought:
+	case .Thought_Delta:
+		session.thought_streamed = true
 		send_chunk(session, "agent_thought_chunk", event.text)
+	case .Thought:
+		if session.thought_streamed {
+			session.thought_streamed = false
+			return
+		}
+		send_chunk(session, "agent_thought_chunk", event.text)
+	case .Reply_Delta:
+		session.reply_streamed = true
+		send_chunk(session, "agent_message_chunk", event.text)
 	case .Reply:
+		if session.reply_streamed {
+			session.reply_streamed = false
+			return
+		}
 		send_chunk(session, "agent_message_chunk", event.text)
 	case .Notice:
 		if len(strings.trim_space(event.text)) > 0 {
@@ -534,6 +550,8 @@ prompt_worker :: proc(data: rawptr) {
 	omf.agent_on_event(agent, acp_event_handler, session)
 	sync.mutex_lock(&session.mu)
 	session.agent = agent
+	session.reply_streamed = false
+	session.thought_streamed = false
 	sync.mutex_unlock(&session.mu)
 	if intrinsics.atomic_load(&session.cancel_requested) != 0 {
 		omf.agent_request_interrupt(agent)
@@ -550,9 +568,6 @@ prompt_worker :: proc(data: rawptr) {
 			send_update(session, update)
 			session.current_tool_call_id = ""
 		}
-	} else if result.status == omf.STATUS_DONE || result.status == omf.STATUS_REPLIED {
-		// 最后一轮回复没有经过 Reply 事件，直接作为助手消息发出去。
-		send_chunk(session, "agent_message_chunk", result.summary)
 	}
 	omf.agent_clear_interrupt(agent)
 	if result.status == omf.STATUS_ERROR {

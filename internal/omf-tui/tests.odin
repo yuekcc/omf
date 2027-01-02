@@ -217,7 +217,12 @@ test_app_full_ui_flow :: proc(t: ^testing.T) {
 	app.turn_started_ms = tui.now_ms()
 	test_push_ui_event(app, .tool_start, name = "bash", command = "echo hi")
 	test_push_ui_event(app, .tool_end, name = "bash", text = "hi\n[exit 0, 0.0s]")
+	test_push_ui_event(app, .reply_delta, text = "## Work")
+	test_push_ui_event(app, .reply_delta, text = "ing")
+	app_pump_events(app)
+	mem.dynamic_arena_reset(&arena)
 	test_push_ui_event(app, .reply, text = "## Working")
+	test_push_ui_event(app, .reply, text = "**all done**")
 	test_push_ui_event(app, .turn_done, status = omf.STATUS_DONE, summary = "**all done**")
 	app_pump_events(app)
 	mem.dynamic_arena_reset(&arena)
@@ -227,6 +232,7 @@ test_app_full_ui_flow :: proc(t: ^testing.T) {
 
 	found_tool := false
 	found_done := false
+	working_lines := 0
 	for id in app.view.first_id ..< tui.conv_end(&app.view) {
 		if line, ok := tui.conv_line_at(&app.view, id); ok {
 			if strings.contains(line, "Bash") && strings.contains(line, "echo hi") {
@@ -235,10 +241,14 @@ test_app_full_ui_flow :: proc(t: ^testing.T) {
 			if strings.contains(line, "all done") {
 				found_done = true
 			}
+			if strings.contains(line, "Working") {
+				working_lines += 1
+			}
 		}
 	}
 	testing.expect(t, found_tool)
 	testing.expect(t, found_done)
+	testing.expect_value(t, working_lines, 1)
 
 	// 真实 worker 线程提交普通消息：使用不可达端点，应立即返回错误并恢复界面。
 	test_app_key(app, .rune, 'h')
