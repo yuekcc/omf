@@ -73,7 +73,8 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 | --- | --- |
 | `agent.odin` | agent loop、会话状态读写、transcript 采纳、事件向外发、中断标志、meta |
 | `session.odin` | 会话目录、会话级 config.json 与 `$OMF_HOME/config.json`、会话查找 |
-| `skills.odin` | SKILL.md front matter、skills 查找顺序、system prompt 分节、`/skill:名称` 展开 |
+| `prompt.odin` | system prompt 组装：Tools、Environment、全局与项目 AGENTS.md、各节拼接 |
+| `skills.odin` | SKILL.md front matter、skills 查找顺序、`<available_skills>` 块、`/skill:名称` 展开 |
 | `tools.odin` | bash 工具定义与执行、超时、输出截断 |
 | `shell.odin`, `shell_*.odin` | 找 Git Bash / POSIX shell、把命令交给 bash、Windows Job Object 结束进程树 |
 | `providers.odin` | Responses API 客户端（libcurl）、item 构造与回复解析、空调用补齐 |

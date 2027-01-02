@@ -351,6 +351,23 @@ append_text :: proc(path: string, text: string) -> bool {
 	return true
 }
 
+// git_root 从 cwd 向上找仓库根（有 .git 的那一级，worktree 的 .git 文件也算）。
+@(private)
+git_root :: proc(cwd: string) -> (string, bool) {
+	dir := absolute_path(cwd)
+	for {
+		if os.exists(join_path(dir, ".git")) {
+			return dir, true
+		}
+		parent := filepath.dir(dir)
+		if equal_path(parent, dir) {
+			break
+		}
+		dir = parent
+	}
+	return "", false
+}
+
 // display_path 把路径分隔符统一成 `/`，用于提示词里的 cwd 和 skill 位置。
 @(private)
 display_path :: proc(path: string) -> string {
