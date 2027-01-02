@@ -79,6 +79,7 @@ Color_Spec :: struct {
 	bold:           bool,
 	dim:            bool,
 	italic:         bool,
+	underline:      bool,
 	strikethrough:  bool,
 	reverse:        bool,
 }
@@ -109,7 +110,7 @@ THEME_MD_CODE :: Color_Spec{ansi16_fg = 33, ansi256 = 180, rgb = {229, 192, 123}
 THEME_MD_QUOTE :: Color_Spec{ansi16_fg = 90, ansi256 = 245, rgb = {148, 154, 166}, bg_ansi256 = -1, italic = true}
 THEME_MD_ITALIC :: Color_Spec{ansi16_fg = 39, ansi256 = 252, rgb = {220, 223, 228}, bg_ansi256 = -1, italic = true}
 THEME_MD_STRIKE :: Color_Spec{ansi16_fg = 90, ansi256 = 245, rgb = {148, 154, 166}, bg_ansi256 = -1, dim = true, strikethrough = true}
-THEME_MD_LINK :: Color_Spec{ansi16_fg = 34, ansi256 = 75, rgb = {97, 175, 239}, bg_ansi256 = -1}
+THEME_MD_LINK :: Color_Spec{ansi16_fg = 36, ansi256 = 38, rgb = {0, 150, 175}, bg_ansi256 = -1, underline = true}
 THEME_MD_FENCE :: Color_Spec{ansi16_fg = 90, ansi256 = 244, rgb = {132, 140, 154}, bg_ansi256 = -1, bold = true}
 THEME_MD_TABLE_HEADER :: Color_Spec{ansi16_fg = 36, ansi256 = 81, rgb = {103, 212, 242}, bg_ansi256 = -1, bold = true}
 THEME_SYN_KEYWORD :: Color_Spec{ansi16_fg = 35, ansi256 = 176, rgb = {198, 120, 221}, bg_ansi256 = -1}
@@ -330,6 +331,11 @@ theme_open_spec :: proc(b: ^strings.Builder, theme: Theme, spec: Color_Spec) {
 	if spec.italic {
 		if !first { strings.write_byte(b, ';') }
 		strings.write_byte(b, '3')
+		first = false
+	}
+	if spec.underline {
+		if !first { strings.write_byte(b, ';') }
+		strings.write_byte(b, '4')
 		first = false
 	}
 	if spec.strikethrough {

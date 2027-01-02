@@ -401,11 +401,24 @@ md_render_inline_children :: proc(ctx: ^Md_Ctx, node: ^commonmark.Node, style: I
 			strings.write_string(&out, sub)
 		case .Link:
 			sub := md_render_inline_children(ctx, child, inline_some(.md_link), base)
-			strings.write_string(&out, sub)
 			url := cstr_string(commonmark.node_get_url(child), ctx.a)
+			clickable := web_url_valid(url)
+			if clickable {
+				write_link_open(&out, url)
+			}
+			strings.write_string(&out, sub)
+			if clickable {
+				write_link_close(&out)
+			}
 			if len(url) > 0 {
 				strings.write_byte(&out, ' ')
+				if clickable {
+					write_link_open(&out, url)
+				}
 				theme_paint(&out, ctx.th, .muted, url)
+				if clickable {
+					write_link_close(&out)
+				}
 			}
 		case .Image:
 			sub := md_render_inline_children(ctx, child, inline_some(.md_link), base)
@@ -413,7 +426,14 @@ md_render_inline_children :: proc(ctx: ^Md_Ctx, node: ^commonmark.Node, style: I
 			url := cstr_string(commonmark.node_get_url(child), ctx.a)
 			if len(url) > 0 {
 				strings.write_byte(&out, ' ')
+				clickable := web_url_valid(url)
+				if clickable {
+					write_link_open(&out, url)
+				}
 				theme_paint(&out, ctx.th, .muted, url)
+				if clickable {
+					write_link_close(&out)
+				}
 			}
 		case .HTML_Inline:
 			lit := cstr_string(commonmark.node_get_literal(child), ctx.a)

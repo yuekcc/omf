@@ -416,6 +416,8 @@ wrap_ansi :: proc(text: string, max_cols_raw: int, word_breaks: bool, allocator:
 	line_start_out := 0
 	break_out_idx := -1
 	break_in_idx := -1
+	active_link := ""
+	break_link := ""
 
 	i := 0
 	for i < len(text) {
@@ -431,6 +433,13 @@ wrap_ansi :: proc(text: string, max_cols_raw: int, word_breaks: bool, allocator:
 					strings.write_string(&active_sgr, seq)
 				}
 			}
+			if _, is_marker, is_open := parse_link_marker(seq); is_marker {
+				if is_open {
+					active_link = seq
+				} else {
+					active_link = ""
+				}
+			}
 			i = next
 			continue
 		}
@@ -439,6 +448,9 @@ wrap_ansi :: proc(text: string, max_cols_raw: int, word_breaks: bool, allocator:
 			continue
 		}
 		if text[i] == '\n' {
+			if len(active_link) > 0 {
+				strings.write_string(&b, LINK_MARKER_CLOSE)
+			}
 			if len(strings.to_string(active_sgr)) > 0 {
 				strings.write_string(&b, "\x1b[0m")
 			}
@@ -446,10 +458,14 @@ wrap_ansi :: proc(text: string, max_cols_raw: int, word_breaks: bool, allocator:
 			if len(strings.to_string(active_sgr)) > 0 {
 				strings.write_string(&b, strings.to_string(active_sgr))
 			}
+			if len(active_link) > 0 {
+				strings.write_string(&b, active_link)
+			}
 			line_cols = 0
 			line_start_out = len(b.buf)
 			break_out_idx = -1
 			break_in_idx = -1
+			break_link = ""
 			i += 1
 			continue
 		}
@@ -471,6 +487,9 @@ wrap_ansi :: proc(text: string, max_cols_raw: int, word_breaks: bool, allocator:
 			if break_out_idx >= 0 {
 				if break_out_idx > line_start_out && break_in_idx >= 0 {
 					resize(&b.buf, break_out_idx)
+					if len(break_link) > 0 {
+						strings.write_string(&b, LINK_MARKER_CLOSE)
+					}
 					if len(strings.to_string(break_sgr)) > 0 {
 						strings.write_string(&b, "\x1b[0m")
 					}
@@ -478,15 +497,23 @@ wrap_ansi :: proc(text: string, max_cols_raw: int, word_breaks: bool, allocator:
 					if len(strings.to_string(break_sgr)) > 0 {
 						strings.write_string(&b, strings.to_string(break_sgr))
 					}
+					if len(break_link) > 0 {
+						strings.write_string(&b, break_link)
+					}
 					strings.builder_reset(&active_sgr)
 					strings.write_string(&active_sgr, strings.to_string(break_sgr))
+					active_link = break_link
 					i = break_in_idx
 					line_cols = 0
 					line_start_out = len(b.buf)
 					break_out_idx = -1
 					break_in_idx = -1
+					break_link = ""
 					continue
 				}
+			}
+			if len(active_link) > 0 {
+				strings.write_string(&b, LINK_MARKER_CLOSE)
 			}
 			if len(strings.to_string(active_sgr)) > 0 {
 				strings.write_string(&b, "\x1b[0m")
@@ -495,10 +522,14 @@ wrap_ansi :: proc(text: string, max_cols_raw: int, word_breaks: bool, allocator:
 			if len(strings.to_string(active_sgr)) > 0 {
 				strings.write_string(&b, strings.to_string(active_sgr))
 			}
+			if len(active_link) > 0 {
+				strings.write_string(&b, active_link)
+			}
 			line_cols = 0
 			line_start_out = len(b.buf)
 			break_out_idx = -1
 			break_in_idx = -1
+			break_link = ""
 			continue
 		}
 
@@ -507,6 +538,7 @@ wrap_ansi :: proc(text: string, max_cols_raw: int, word_breaks: bool, allocator:
 			break_in_idx = i + 1
 			strings.builder_reset(&break_sgr)
 			strings.write_string(&break_sgr, strings.to_string(active_sgr))
+			break_link = active_link
 		}
 
 		if text[i] == '\t' {

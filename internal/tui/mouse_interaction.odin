@@ -1,17 +1,20 @@
-// 全屏鼠标交互：输入区定位/拖选、会话滚动条、文本选择与折叠点击。
+// 全屏鼠标交互：输入区定位/拖选、会话滚动条、文本选择、链接点击与折叠点击。
 package tui
 
 import "base:runtime"
+import "core:strings"
 
 Transcript_Mouse_Kind :: enum {
 	other,
 	handled,
 	copy,
+	link,
 }
 
 Transcript_Mouse_Result :: struct {
 	kind: Transcript_Mouse_Kind,
 	text: string,
+	url:  string,
 }
 
 mouse_matches_frame :: proc(view: ^Conversation_View, current: Size, event: Mouse_Event) -> bool {
@@ -157,6 +160,11 @@ handle_transcript_mouse :: proc(
 		view.mouse_gesture = nil
 		selection_gesture_move(&gesture, point)
 		if !gesture.moved {
+			if url, has_link := link_url_at(view, event.row, event.col - 1); has_link {
+				result.kind = .link
+				result.url = strings.clone(url, allocator)
+				return result
+			}
 			if id, has_tool := conv_tool_at_row(view, event.row); has_tool {
 				conv_toggle_tool_expanded(view, id)
 			}

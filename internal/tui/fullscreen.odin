@@ -70,12 +70,13 @@ fullscreen_chrome_layout :: proc(
 }
 
 Transcript_Line :: struct {
-	wrapped:      string,
-	prefix:       int,
-	added_gutter: int,
-	selectable:   bool,
-	kind:         Tool_Row_Kind,
-	has_kind:     bool,
+	wrapped:       string,
+	prefix:        int,
+	added_gutter:  int,
+	selectable:    bool,
+	kind:          Tool_Row_Kind,
+	has_kind:      bool,
+	links_allowed: bool,
 }
 
 limit_wrapped_rows :: proc(wrapped: string, limit: int, has_limit: bool) -> string {
@@ -246,6 +247,7 @@ format_transcript_line :: proc(
 				wrapped = md_render_table_alloc(arena, view.frame_theme, raw, width),
 				prefix = gutter,
 				selectable = true,
+				links_allowed = true,
 			}
 		}
 		if raw, is_panel := conv_user_panel_source_at(view, line_id); is_panel {
@@ -281,6 +283,7 @@ format_transcript_line :: proc(
 		selectable = !(has_kind && kind == .hint),
 		kind = kind,
 		has_kind = has_kind,
+		links_allowed = has_id && conv_links_allowed_at(view, line_id),
 	}
 }
 
@@ -650,6 +653,7 @@ render_fullscreen_conversation :: proc(
 	view.pinned_header_rows = 0
 	view.jump_latest_row = (len(dialog) == 0 && jump_latest_rows > 0 && width > 0) ? header_rows + body_rows + 1 : 0
 	hit_rows := make([]Maybe(Selection_Row), rows, a)
+	clear_link_spans(view)
 
 	rows_out := make([dynamic]string, 0, rows, a)
 	if header_rows > 0 {
@@ -695,6 +699,23 @@ render_fullscreen_conversation :: proc(
 				skip = view.anchor_skip
 			}
 			wrapped_lines := split_wrapped_rows(formatted.wrapped, a)
+			clean_rows := make([]string, len(wrapped_lines), a)
+			link_first_rows := make([]int, len(wrapped_lines), a)
+			link_count_rows := make([]int, len(wrapped_lines), a)
+			carry_link := ""
+			for raw_row, row_index in wrapped_lines {
+				clean, first, count := extract_row_links(
+					raw_row,
+					&carry_link,
+					formatted.links_allowed,
+					a,
+					view.allocator,
+					&view.link_spans,
+				)
+				clean_rows[row_index] = clean
+				link_first_rows[row_index] = first
+				link_count_rows[row_index] = count
+			}
 			if skip >= len(wrapped_lines) {
 				continue
 			}
@@ -704,7 +725,7 @@ render_fullscreen_conversation :: proc(
 			}
 			wrap_from_end := skip
 			for li := visible_rows - 1; li >= 0 && len(body) < body_rows; li -= 1 {
-				wrapped_line := wrapped_lines[li]
+				wrapped_line := clean_rows[li]
 				rendered := wrapped_line
 				if formatted.added_gutter != 0 {
 					tool_line: strings.Builder
@@ -725,6 +746,8 @@ render_fullscreen_conversation :: proc(
 						wrap_from_end = wrap_from_end,
 						prefix = formatted.prefix,
 						selectable = formatted.selectable,
+						link_first = link_first_rows[li],
+						link_count = link_count_rows[li],
 					},
 					kind = formatted.kind,
 					has_kind = formatted.has_kind,

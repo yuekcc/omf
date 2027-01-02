@@ -560,3 +560,148 @@ test_transcript_selection_highlight_and_copy :: proc(t: ^testing.T) {
 	testing.expect_value(t, release.kind, Transcript_Mouse_Kind.copy)
 	testing.expect_value(t, release.text, "llo worl")
 }
+
+@(test)
+test_markdown_link_style_is_browser_link_colour :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	defer free_all(a)
+	b: strings.Builder
+	strings.builder_init_none(&b, a)
+	theme_paint(&b, theme_init(.truecolor), .md_link, "link")
+	testing.expect_value(t, strings.to_string(b), "\x1b[4;38;2;0;150;175mlink\x1b[0m")
+	strings.builder_reset(&b)
+	theme_paint(&b, theme_init(.ansi256), .md_link, "link")
+	testing.expect_value(t, strings.to_string(b), "\x1b[4;38;5;38mlink\x1b[0m")
+}
+
+@(test)
+test_web_link_validation_and_extraction :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	defer free_all(a)
+	testing.expect(t, web_url_valid("https://example.com/a?b=c"))
+	testing.expect(t, web_url_valid("http://127.0.0.1:8080/"))
+	testing.expect(t, !web_url_valid("http://"))
+	testing.expect(t, !web_url_valid("ftp://example.com"))
+	testing.expect(t, !web_url_valid("javascript:alert(1)"))
+	testing.expect(t, !web_url_valid("https://example.com/a b"))
+	too_long := strings.concatenate({"https://example.com/", strings.repeat("x", LINK_MAX_URL_BYTES)}, a)
+	testing.expect(t, !web_url_valid(too_long))
+
+	row: strings.Builder
+	strings.builder_init_none(&row, a)
+	strings.write_string(&row, "前 ")
+	write_link_open(&row, "https://example.com/x")
+	strings.write_string(&row, "标签")
+	write_link_close(&row)
+	strings.write_string(&row, " 尾")
+	carry := ""
+	spans := make([dynamic]Link_Span, 0, 4, context.allocator)
+	defer {
+		for span in spans {
+			delete(span.url, context.allocator)
+		}
+		delete(spans)
+	}
+	clean, first, count := extract_row_links(strings.to_string(row), &carry, true, a, context.allocator, &spans)
+	testing.expect_value(t, clean, "前 标签 尾")
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, first, 0)
+	// “前”占两列，空格一列，标签两个汉字共四列：从第 3 列到第 7 列。
+	testing.expect_value(t, spans[0].start, 3)
+	testing.expect_value(t, spans[0].end, 7)
+	testing.expect_value(t, spans[0].url, "https://example.com/x")
+
+	// 折行后每一行都自带链接标记，各自能解析出链接。
+	long := strings.concatenate({"alpha ", "", ""}, a)
+	long_row: strings.Builder
+	strings.builder_init_none(&long_row, a)
+	strings.write_string(&long_row, long)
+	write_link_open(&long_row, "https://example.com/wrap")
+	strings.write_string(&long_row, "one two three four five")
+	write_link_close(&long_row)
+	wrapped := wrap_ansi_alloc(strings.to_string(long_row), 12, a)
+	carry = ""
+	pos := 0
+	linked_rows := 0
+	for {
+		line, ok := next_line(wrapped, &pos)
+		if !ok {
+			break
+		}
+		row_clean, _, row_count := extract_row_links(line, &carry, true, a, context.allocator, &spans)
+		testing.expect(t, !strings.contains(row_clean, LINK_MARKER_PREFIX))
+		if row_count > 0 {
+			linked_rows += 1
+		}
+	}
+	testing.expect(t, linked_rows >= 2)
+}
+
+@(test)
+test_markdown_link_click_returns_url :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	defer free_all(a)
+	view := conv_init(context.allocator)
+	defer conv_destroy(&view)
+	editor: Editor_State
+	editor_init(&editor, context.allocator)
+	defer editor_destroy(&editor)
+	painter := renderer_init(context.allocator)
+	painter.dry_run = true
+	defer renderer_destroy(&painter)
+	th := theme_init(.none)
+	render := markdown_render_alloc(
+		context.allocator,
+		th,
+		"see [example](https://example.test/page) now",
+		79,
+		false,
+	)
+	defer delete(render, context.allocator)
+	conv_append_line(&view, render, "", .markdown)
+	conv_flush(&view)
+	footer := []string{"", "footer"}
+	render_fullscreen_conversation(context.allocator, &painter, &view, &editor, "", nil, nil, footer, nil, th, nil, nil)
+	size := view.frame_size
+	row := 0
+	var_span := Link_Span{}
+	for maybe_hit, index in view.hit_rows {
+		if hit, ok := maybe_hit.?; ok && hit.link_count > 0 {
+			row = index + 1
+			var_span = view.link_spans[hit.link_first]
+			break
+		}
+	}
+	testing.expect(t, row > 0)
+	for painted in painter.rows {
+		testing.expect(t, !strings.contains(painted, LINK_MARKER_PREFIX))
+	}
+	col := var_span.start + 1
+	press := handle_transcript_mouse(&view, &painter, size, Mouse_Event{row = row, col = col, kind = .left}, a)
+	testing.expect_value(t, press.kind, Transcript_Mouse_Kind.handled)
+	release := handle_transcript_mouse(&view, &painter, size, Mouse_Event{row = row, col = col, kind = .left_release}, a)
+	testing.expect_value(t, release.kind, Transcript_Mouse_Kind.link)
+	testing.expect_value(t, release.url, "https://example.test/page")
+
+	// 点在链接左边的普通文字上，不产生链接。
+	render_fullscreen_conversation(context.allocator, &painter, &view, &editor, "", nil, nil, footer, nil, th, nil, nil)
+	plain_col := 1
+	press = handle_transcript_mouse(&view, &painter, size, Mouse_Event{row = row, col = plain_col, kind = .left}, a)
+	testing.expect_value(t, press.kind, Transcript_Mouse_Kind.handled)
+	release = handle_transcript_mouse(&view, &painter, size, Mouse_Event{row = row, col = plain_col, kind = .left_release}, a)
+	testing.expect_value(t, release.kind, Transcript_Mouse_Kind.handled)
+}
+
+@(test)
+test_markdown_table_rows_without_outer_pipes :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	defer free_all(a)
+	th := theme_init(.none)
+	source := "Name | Num\n:--- | ---:\n中文 | 7\nplain | 8"
+	table := md_render_table_alloc(a, th, source, 40)
+	plain := strip_ansi(table, a)
+	testing.expect(t, strings.contains(plain, "Name"))
+	testing.expect(t, strings.contains(plain, "中文"))
+	testing.expect(t, strings.contains(plain, "plain"))
+	testing.expect(t, strings.contains(plain, "8"))
+}

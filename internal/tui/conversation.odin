@@ -104,6 +104,7 @@ Conversation_View :: struct {
 	first_id:             int,
 	max_lines_cap:        int,
 	hit_rows:             [dynamic]Maybe(Selection_Row),
+	link_spans:           [dynamic]Link_Span,
 	prompt_frame:         Prompt_Frame,
 	dialog_frame:         Maybe(Dialog_Frame),
 	mouse_gesture:        Maybe(Selection_Gesture),
@@ -162,6 +163,7 @@ conv_init :: proc(allocator: runtime.Allocator) -> Conversation_View {
 conv_line_init_buffers :: proc(v: ^Conversation_View) {
 	v.lines = make([dynamic]Conv_Line, 0, 64, v.allocator)
 	v.hit_rows = make([dynamic]Maybe(Selection_Row), 0, 32, v.allocator)
+	v.link_spans = make([dynamic]Link_Span, 0, 8, v.allocator)
 	v.scroll_rows = make([dynamic]Scroll_Row, 0, 64, v.allocator)
 	v.pinned_users = make([dynamic]Pinned_User, 0, 8, v.allocator)
 	v.user_rows = make([dynamic]int, 0, 16, v.allocator)
@@ -192,6 +194,7 @@ conv_clear :: proc(v: ^Conversation_View) {
 	}
 	clear(&v.lines)
 	clear(&v.hit_rows)
+	clear_link_spans(v)
 	prompt_frame_clear(&v.prompt_frame)
 	v.dialog_frame = nil
 	v.mouse_gesture = nil
@@ -231,6 +234,7 @@ conv_destroy :: proc(v: ^Conversation_View) {
 	conv_clear(v)
 	delete(v.lines)
 	delete(v.hit_rows)
+	delete(v.link_spans)
 	delete(v.scroll_rows)
 	delete(v.pinned_users)
 	delete(v.user_rows)
@@ -587,6 +591,15 @@ conv_append_markdown_table :: proc(v: ^Conversation_View, raw_source: string) {
 
 conv_tool_body_width :: proc(width: int) -> int {
 	return max(1, width - 2)
+}
+
+// conv_links_allowed_at 报告这一行是不是模型回复里的 Markdown，只有它的链接能点击。
+conv_links_allowed_at :: proc(v: ^Conversation_View, id: int) -> bool {
+	if id < v.first_id || id >= conv_end(v) {
+		return false
+	}
+	fold := conv_line(v, id).fold
+	return fold == .markdown || fold == .table_block
 }
 
 conv_detail_expanded :: proc(v: ^Conversation_View) -> bool {

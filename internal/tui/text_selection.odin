@@ -16,6 +16,8 @@ Selection_Row :: struct {
 	prefix:        int,
 	width:         int,
 	selectable:    bool,
+	link_first:    int,
+	link_count:    int,
 	fingerprint:   u64,
 }
 
