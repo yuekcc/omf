@@ -1009,6 +1009,16 @@ app_handle_mouse :: proc(app: ^App, event: tui.Mouse_Event) {
 		}
 		app.dirty = true
 		return
+	case .link:
+		if open_link(result.url) {
+			tui.conv_show_notice(&app.view, "Opening link", tui.now_ms())
+		} else if tui.write_clipboard(result.url) {
+			tui.conv_show_notice(&app.view, "No browser here: copied link", tui.now_ms())
+		} else {
+			tui.conv_show_notice(&app.view, "No browser here: could not copy link", tui.now_ms())
+		}
+		app.dirty = true
+		return
 	case .other:
 	}
 	if tui.navigate_with_mouse(&app.view, event) {
