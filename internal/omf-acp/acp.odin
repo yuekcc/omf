@@ -328,6 +328,37 @@ tool_input_value :: proc(args: string) -> (json.Value, bool) {
 	return parsed, true
 }
 
+// acp_stream_chunk 决定一个思考/回复事件是否要作为文本块发给编辑器。
+// 一段已经通过增量发过时，随后的全文事件跳过，免得内容重复。
+@(private)
+acp_stream_chunk :: proc(
+	session: ^Session,
+	kind: omf.Event_Kind,
+	text: string,
+) -> (chunk_kind: string, chunk: string, ok: bool) {
+	#partial switch kind {
+	case .Thought_Delta:
+		session.thought_streamed = true
+		return "agent_thought_chunk", text, true
+	case .Thought:
+		if session.thought_streamed {
+			session.thought_streamed = false
+			return "", "", false
+		}
+		return "agent_thought_chunk", text, true
+	case .Reply_Delta:
+		session.reply_streamed = true
+		return "agent_message_chunk", text, true
+	case .Reply:
+		if session.reply_streamed {
+			session.reply_streamed = false
+			return "", "", false
+		}
+		return "agent_message_chunk", text, true
+	}
+	return "", "", false
+}
+
 acp_event_handler :: proc(user_data: rawptr, event: omf.Agent_Event) {
 	session := cast(^Session)user_data
 	if session == nil {
@@ -378,24 +409,10 @@ acp_event_handler :: proc(user_data: rawptr, event: omf.Agent_Event) {
 		}
 		send_update(session, update)
 		session.current_tool_call_id = ""
-	case .Thought_Delta:
-		session.thought_streamed = true
-		send_chunk(session, "agent_thought_chunk", event.text)
-	case .Thought:
-		if session.thought_streamed {
-			session.thought_streamed = false
-			return
+	case .Thought_Delta, .Thought, .Reply_Delta, .Reply:
+		if kind, text, ok := acp_stream_chunk(session, event.kind, event.text); ok {
+			send_chunk(session, kind, text)
 		}
-		send_chunk(session, "agent_thought_chunk", event.text)
-	case .Reply_Delta:
-		session.reply_streamed = true
-		send_chunk(session, "agent_message_chunk", event.text)
-	case .Reply:
-		if session.reply_streamed {
-			session.reply_streamed = false
-			return
-		}
-		send_chunk(session, "agent_message_chunk", event.text)
 	case .Notice:
 		if len(strings.trim_space(event.text)) > 0 {
 			send_chunk(session, "agent_message_chunk", strings.concatenate({"[omf] ", event.text}))

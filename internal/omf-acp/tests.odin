@@ -96,3 +96,30 @@ test_text_chunk_update :: proc(t: ^testing.T) {
 	testing.expect(t, is_text)
 	testing.expect_value(t, string(text), "先看文件")
 }
+
+// 目标：一段先收到增量后收到全文时，全文跳过；没收到增量时全文照发。
+@(test)
+test_streamed_chunks_suppress_full_event :: proc(t: ^testing.T) {
+	session := new(Session)
+	defer free(session)
+
+	kind, text, ok := acp_stream_chunk(session, .Reply_Delta, "hel")
+	testing.expect(t, ok)
+	testing.expect_value(t, kind, "agent_message_chunk")
+	testing.expect_value(t, text, "hel")
+	_, _, skipped := acp_stream_chunk(session, .Reply, "hello")
+	testing.expect(t, !skipped)
+	_, reply_text, sent := acp_stream_chunk(session, .Reply, "hello")
+	testing.expect(t, sent)
+	testing.expect_value(t, reply_text, "hello")
+
+	kind, text, ok = acp_stream_chunk(session, .Thought_Delta, "why")
+	testing.expect(t, ok)
+	testing.expect_value(t, kind, "agent_thought_chunk")
+	testing.expect_value(t, text, "why")
+	_, _, thought_skipped := acp_stream_chunk(session, .Thought, "why")
+	testing.expect(t, !thought_skipped)
+	_, thought_text, thought_sent := acp_stream_chunk(session, .Thought, "why")
+	testing.expect(t, thought_sent)
+	testing.expect_value(t, thought_text, "why")
+}
