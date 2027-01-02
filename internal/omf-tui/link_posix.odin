@@ -2,23 +2,17 @@
 // 在桌面环境下用系统命令打开网页链接；SSH 或无桌面时返回 false，由调用方复制地址。
 package omf_tui
 
+import "base:runtime"
 import "core:os"
-import "core:strings"
+import "core:thread"
 import "omf:tui"
 
+// open_link_reap 等打开链接的子进程结束并回收它，免得留下僵尸进程。
 @(private)
-command_exists :: proc(name: string) -> bool {
-	path_env := os.get_env("PATH", context.temp_allocator)
-	for entry in strings.split(path_env, ":", context.temp_allocator) {
-		if len(entry) == 0 {
-			continue
-		}
-		candidate := strings.concatenate({entry, "/", name}, context.temp_allocator)
-		if os.is_file(candidate) {
-			return true
-		}
-	}
-	return false
+open_link_reap :: proc(data: rawptr) {
+	process := cast(^os.Process)data
+	_, _ = os.process_wait(process^, os.TIMEOUT_INFINITE)
+	free(process, runtime.heap_allocator())
 }
 
 open_link :: proc(url: string) -> bool {
@@ -38,9 +32,14 @@ open_link :: proc(url: string) -> bool {
 			return false
 		}
 	}
-	if !command_exists(opener) {
+	process, start_error := os.process_start(os.Process_Desc{command = []string{opener, url}})
+	if start_error != nil {
 		return false
 	}
-	_, start_error := os.process_start(os.Process_Desc{command = []string{opener, url}})
-	return start_error == nil
+	handle := new(os.Process, runtime.heap_allocator())
+	handle^ = process
+	if worker := thread.create_and_start_with_data(handle, open_link_reap, nil, .Low, true); worker == nil {
+		free(handle, runtime.heap_allocator())
+	}
+	return true
 }
