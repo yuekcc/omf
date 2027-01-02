@@ -5,6 +5,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:bufio"
 import "core:encoding/json"
+import "core:flags"
 import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
@@ -650,47 +651,44 @@ run :: proc() {
 
 USAGE :: "usage: omf-acp [--model MODEL] [--api-base URL]"
 
+Acp_Flags :: struct {
+	model:    [dynamic]string,
+	api_base: [dynamic]string,
+	version:  bool,
+}
+
 parse_cli :: proc(argv: []string) -> (run_server: bool, exit_code: int) {
-	for index := 0; index < len(argv); index += 1 {
-		original := argv[index]
-		argument := original
-		attached := ""
-		has_attached := false
-		if strings.has_prefix(argument, "--") {
-			if equals := strings.index(argument, "="); equals > 0 {
-				attached = argument[equals + 1:]
-				argument = argument[:equals]
-				has_attached = true
-			}
-		}
-		switch argument {
-		case "-h", "--help":
+	raw: Acp_Flags
+	parse_error := flags.parse(&raw, argv, .Unix)
+	defer {
+		delete(raw.model)
+		delete(raw.api_base)
+	}
+	if parse_error != nil {
+		#partial switch error in parse_error {
+		case flags.Help_Request:
 			fmt.println(USAGE)
 			return false, 0
-		case "--version":
-			fmt.println(omf.VERSION)
-			return false, 0
-		case "--model", "--api-base":
-			value := attached
-			if !has_attached {
-				if index + 1 >= len(argv) {
-					omf.warn(fmt.aprintf("omf-acp: {} needs a value", argument))
-					return false, 2
-				}
-				index += 1
-				value = argv[index]
-			}
-			if argument == "--model" {
-				flag_model = value
-				flag_has_model = true
-			} else {
-				flag_api_base = value
-				flag_has_api_base = true
-			}
-		case:
-			omf.warn(fmt.aprintf("omf-acp: unrecognized argument: {}", original))
-			return false, 2
+		case flags.Parse_Error:
+			omf.warn(fmt.aprintf("omf-acp: {}", error.message))
+		case flags.Validation_Error:
+			omf.warn(fmt.aprintf("omf-acp: {}", error.message))
+		case flags.Open_File_Error:
+			omf.warn("omf-acp: cannot open a file given on the command line")
 		}
+		return false, 2
+	}
+	if raw.version {
+		fmt.println(omf.VERSION)
+		return false, 0
+	}
+	if len(raw.model) > 0 {
+		flag_model = raw.model[0]
+		flag_has_model = true
+	}
+	if len(raw.api_base) > 0 {
+		flag_api_base = raw.api_base[0]
+		flag_has_api_base = true
 	}
 	return true, 0
 }

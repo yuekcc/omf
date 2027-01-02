@@ -3,6 +3,7 @@
 package omf_tui
 
 import "base:runtime"
+import "core:flags"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -59,85 +60,65 @@ Args :: struct {
 	show_help:      bool,
 }
 
-// option_value 取一个选项的值：`--name=value` 或 `--name value`。
-option_value :: proc(
-	argv: []string,
-	index: ^int,
-	attached: string,
-	has_attached: bool,
-	option: string,
-) -> (string, bool) {
-	if has_attached {
-		return attached, true
-	}
-	if index^ + 1 >= len(argv) {
-		omf.warn(fmt.aprintf("omf: {} needs a value", option))
-		return "", false
-	}
-	index^ += 1
-	return argv[index^], true
+// Raw_Args 是 core:flags 解析用的结构：单值选项用 [dynamic]string 承接，len > 0 表示命令行给过它。
+Raw_Args :: struct {
+	task:          [dynamic]string `args:"pos=0"`,
+	print_task:    [dynamic]string `args:"name=print,short=p"`,
+	resume:        [dynamic]string,
+	cont:          bool            `args:"name=continue,short=c"`,
+	model:         [dynamic]string,
+	api_base:      [dynamic]string,
+	workdir:       [dynamic]string,
+	list_sessions: bool            `args:"name=sessions"`,
+	list_skills:   bool            `args:"name=skills"`,
+	show_version:  bool            `args:"name=version"`,
 }
 
-// parse_args 解析命令行参数；出错时返回 false（调用方退 2）。
-parse_args :: proc(argv: []string) -> (Args, bool) {
-	args := Args{}
-	for index := 0; index < len(argv); index += 1 {
-		argument := argv[index]
-		attached := ""
-		has_attached := false
-		if strings.has_prefix(argument, "--") {
-			if equals := strings.index(argument, "="); equals > 0 {
-				attached = argument[equals + 1:]
-				argument = argument[:equals]
-				has_attached = true
-			}
-		}
-		switch argument {
-		case "-h", "--help":
-			args.show_help = true
-		case "--version":
-			args.show_version = true
-		case "--sessions":
-			args.list_sessions = true
-		case "--skills":
-			args.list_skills = true
-		case "-c", "--continue":
-			args.cont = true
-		case "-p", "--print", "--resume", "--model", "--api-base", "--workdir":
-			value, ok := option_value(argv, &index, attached, has_attached, argument)
-			if !ok {
-				return args, false
-			}
-			switch argument {
-			case "-p", "--print":
-				args.print_task = value
-				args.has_print_task = true
-			case "--resume":
-				args.resume = value
-				args.has_resume = true
-			case "--model":
-				args.model = value
-				args.has_model = true
-			case "--api-base":
-				args.api_base = value
-				args.has_api_base = true
-			case "--workdir":
-				args.workdir = value
-				args.has_workdir = true
-			}
-		case:
-			if len(argument) > 0 && argument[0] == '-' && argument != "-" {
-				omf.warn(fmt.aprintf("omf: unrecognized argument: {}", argument))
-				return args, false
-			}
-			if args.has_task {
-				omf.warn(fmt.aprintf("omf: unexpected argument: {}", argument))
-				return args, false
-			}
-			args.task = argument
-			args.has_task = true
-		}
+// first_value 取单值选项的第一次赋值；没有给过这个选项时返回 false。
+first_value :: proc(values: [dynamic]string) -> (string, bool) {
+	if len(values) == 0 {
+		return "", false
 	}
+	return values[0], true
+}
+
+// parse_args 用 core:flags 的 Unix 风格解析命令行参数；出错时返回 false（调用方退 2）。
+parse_args :: proc(argv: []string) -> (Args, bool) {
+	raw: Raw_Args
+	parse_error := flags.parse(&raw, argv, .Unix)
+	defer {
+		delete(raw.task)
+		delete(raw.print_task)
+		delete(raw.resume)
+		delete(raw.model)
+		delete(raw.api_base)
+		delete(raw.workdir)
+	}
+	if parse_error != nil {
+		#partial switch error in parse_error {
+		case flags.Help_Request:
+			return Args{show_help = true}, true
+		case flags.Parse_Error:
+			omf.warn(fmt.aprintf("omf: {}", error.message))
+		case flags.Validation_Error:
+			omf.warn(fmt.aprintf("omf: {}", error.message))
+		case flags.Open_File_Error:
+			omf.warn("omf: cannot open a file given on the command line")
+		}
+		return Args{}, false
+	}
+	args := Args {
+		cont          = raw.cont,
+		list_sessions = raw.list_sessions,
+		list_skills   = raw.list_skills,
+		show_version  = raw.show_version,
+	}
+	args.task, args.has_task = first_value(raw.task)
+	args.print_task, args.has_print_task = first_value(raw.print_task)
+	args.resume, args.has_resume = first_value(raw.resume)
+	args.model, args.has_model = first_value(raw.model)
+	args.api_base, args.has_api_base = first_value(raw.api_base)
+	args.workdir, args.has_workdir = first_value(raw.workdir)
 	return args, true
 }
 
