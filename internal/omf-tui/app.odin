@@ -91,6 +91,7 @@ App :: struct {
 	live_mark:          int,
 	live_text:          [dynamic]u8,
 	live_dirty:         bool,
+	live_render_at_ms:  i64,
 	last_size:          tui.Size,
 	frame_arena:        mem.Dynamic_Arena,
 }
@@ -141,6 +142,7 @@ app_init :: proc(app: ^App, agent: ^omf.Agent) {
 	app.live_mark = -1
 	app.live_text = make([dynamic]u8, 0, 1024, app.allocator)
 	app.live_dirty = false
+	app.live_render_at_ms = 0
 	app.last_size = tui.term_size()
 	app.dirty = true
 	app.quit = false
@@ -276,8 +278,9 @@ app_pump_events :: proc(app: ^App) {
 		ev := &app.pump_buffer[i]
 		app_process_ui_event(app, ev)
 	}
-	if app.live_dirty {
+	if app.live_dirty && tui.now_ms() >= app.live_render_at_ms {
 		app_live_render(app)
+		app.live_render_at_ms = tui.now_ms() + tui.LOADER_FRAME_MS
 	}
 	app_free_events(&app.pump_buffer, app.allocator)
 }
@@ -324,7 +327,7 @@ app_set_loader_phase :: proc(app: ^App, phase: Loader_Phase, detail: string) {
 app_process_ui_event :: proc(app: ^App, ev: ^Ui_Event) {
 	switch ev.kind {
 	case .model_call:
-		app_live_finish(app)
+		app_live_discard(app)
 		app_set_loader_phase(app, .thinking, "")
 	case .thought:
 		app_finish_thought(app, ev.text)
@@ -341,19 +344,19 @@ app_process_ui_event :: proc(app: ^App, ev: ^Ui_Event) {
 			app_set_loader_phase(app, .streaming, "")
 		}
 	case .tool_start:
-		app_live_finish(app)
+		app_live_discard(app)
 		app_handle_tool_start(app, ev)
 	case .tool_end:
-		app_live_finish(app)
+		app_live_discard(app)
 		app_handle_tool_end(app, ev)
 	case .notice:
-		app_live_finish(app)
+		app_live_discard(app)
 		app_append_plain(app, ev.text)
 	case .error:
-		app_live_finish(app)
+		app_live_discard(app)
 		app_append_error(app, ev.text)
 	case .turn_done:
-		app_live_finish(app)
+		app_live_discard(app)
 		app_finish_turn(app, ev)
 	}
 }
@@ -365,6 +368,7 @@ app_live_reset :: proc(app: ^App) {
 	app.live_kind = .none
 	app.live_mark = -1
 	app.live_dirty = false
+	app.live_render_at_ms = 0
 }
 
 app_live_append :: proc(app: ^App, kind: Live_Kind, text: string) {
@@ -372,11 +376,8 @@ app_live_append :: proc(app: ^App, kind: Live_Kind, text: string) {
 		return
 	}
 	if app.live_kind != kind {
-		app_live_finish(app)
+		app_live_discard(app)
 		app.live_kind = kind
-		app.live_mark = -1
-		app.live_dirty = false
-		clear(&app.live_text)
 	}
 	append(&app.live_text, ..transmute([]u8)text)
 	app.live_dirty = true
@@ -402,12 +403,14 @@ app_live_render :: proc(app: ^App) {
 	app.dirty = true
 }
 
-app_live_finish :: proc(app: ^App) {
+// app_live_discard 丢掉还没等到全文事件的流式临时行。
+app_live_discard :: proc(app: ^App) {
 	if app.live_kind == .none {
 		return
 	}
-	if app.live_dirty {
-		app_live_render(app)
+	if app.live_mark >= 0 && app.live_mark >= app.view.first_id {
+		tui.conv_rewind(&app.view, app.live_mark)
+		app.dirty = true
 	}
 	app_live_reset(app)
 }
@@ -419,7 +422,7 @@ app_finish_reply :: proc(app: ^App, text: string) {
 		}
 		app_live_reset(app)
 	} else {
-		app_live_finish(app)
+		app_live_discard(app)
 	}
 	app_append_assistant_markdown(app, text)
 }
@@ -431,7 +434,7 @@ app_finish_thought :: proc(app: ^App, text: string) {
 		}
 		app_live_reset(app)
 	} else {
-		app_live_finish(app)
+		app_live_discard(app)
 	}
 	app_render_thinking(app, text)
 	app.dirty = true
@@ -582,9 +585,6 @@ app_append_error :: proc(app: ^App, text: string) {
 }
 
 app_append_assistant_markdown :: proc(app: ^App, text: string) {
-	if len(strings.trim_space(text)) == 0 {
-		return
-	}
 	app_append_markdown_text(app, text)
 	app.dirty = true
 }
@@ -596,8 +596,7 @@ app_append_markdown_text :: proc(app: ^App, text: string) {
 	width := max(1, tui.term_size().col - 1)
 	rendered := tui.markdown_render_alloc(app.allocator, app.theme, text, width, false)
 	if len(rendered) > 0 {
-		tui.conv_append_text(&app.view, rendered)
-		tui.conv_append_text(&app.view, "\n")
+		tui.conv_append_markdown_text(&app.view, rendered)
 	}
 	delete(rendered, app.allocator)
 }

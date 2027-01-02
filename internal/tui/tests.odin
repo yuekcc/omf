@@ -584,7 +584,7 @@ test_web_link_validation_and_extraction :: proc(t: ^testing.T) {
 	testing.expect(t, !web_url_valid("ftp://example.com"))
 	testing.expect(t, !web_url_valid("javascript:alert(1)"))
 	testing.expect(t, !web_url_valid("https://example.com/a b"))
-	too_long := strings.concatenate({"https://example.com/", strings.repeat("x", LINK_MAX_URL_BYTES)}, a)
+	too_long := strings.concatenate({"https://example.com/", strings.repeat("x", LINK_MAX_URL_BYTES, a)}, a)
 	testing.expect(t, !web_url_valid(too_long))
 
 	row: strings.Builder
@@ -658,7 +658,7 @@ test_markdown_link_click_returns_url :: proc(t: ^testing.T) {
 		false,
 	)
 	defer delete(render, context.allocator)
-	conv_append_line(&view, render, "", .markdown)
+	conv_append_markdown_text(&view, render)
 	conv_flush(&view)
 	footer := []string{"", "footer"}
 	render_fullscreen_conversation(context.allocator, &painter, &view, &editor, "", nil, nil, footer, nil, th, nil, nil)

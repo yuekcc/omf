@@ -300,3 +300,48 @@ test_tool_display_name_and_bash_result :: proc(t: ^testing.T) {
 	testing.expect(t, is_err)
 	testing.expect_value(t, bash_result_body(timeout_out), "partial")
 }
+
+// 目标：回合出错或中断时，只显示到一半的流式文字被丢掉，不留在会话视图里。
+@(test)
+test_app_discards_partial_stream_on_error :: proc(t: ^testing.T) {
+	home := test_home("omf-tui-partial")
+	testing.expect(t, home != "")
+	defer os.remove_all(home)
+	agent := omf.agent_new(home, true)
+	app := new(App)
+	defer free(app)
+	app_init(app, &agent)
+	defer app_destroy(app)
+	app.painter.dry_run = true
+	app.theme = tui.theme_init(.ansi16)
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, app.allocator, app.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	saved_temp := context.temp_allocator
+	defer context.temp_allocator = saved_temp
+	context.temp_allocator = mem.dynamic_arena_allocator(&arena)
+
+	app.turn_active = true
+	app.turn_started_ms = tui.now_ms()
+	test_push_ui_event(app, .reply_delta, text = "half written")
+	app_pump_events(app)
+	mem.dynamic_arena_reset(&arena)
+	test_push_ui_event(app, .turn_done, status = omf.STATUS_ERROR, summary = "stream broke")
+	app_pump_events(app)
+	mem.dynamic_arena_reset(&arena)
+
+	found_partial := false
+	found_error := false
+	for id in app.view.first_id ..< tui.conv_end(&app.view) {
+		if line, ok := tui.conv_line_at(&app.view, id); ok {
+			if strings.contains(line, "half written") {
+				found_partial = true
+			}
+			if strings.contains(line, "stream broke") {
+				found_error = true
+			}
+		}
+	}
+	testing.expect(t, !found_partial)
+	testing.expect(t, found_error)
+}

@@ -265,7 +265,7 @@ conv_normalize :: proc(v: ^Conversation_View) {
 	if v.first == 0 {
 		return
 	}
-	ordered := make([dynamic]Conv_Line, 0, v.max_lines_cap, v.allocator)
+	ordered := make([dynamic]Conv_Line, 0, len(v.lines), v.allocator)
 	for id in v.first_id ..< conv_end(v) {
 		append(&ordered, v.lines[conv_line_slot(v, id)])
 	}
@@ -451,6 +451,35 @@ conv_append_text :: proc(v: ^Conversation_View, text: string) {
 		rest = rest[nl + 1:]
 	}
 	conv_append_pending(v, rest)
+}
+
+// conv_append_markdown_text 把渲染好的 Markdown 文本按行追加为 .markdown 行，让链接可点击。
+conv_append_markdown_text :: proc(v: ^Conversation_View, text: string) {
+	if len(v.pending) > 0 {
+		conv_flush(v)
+	}
+	rest := text
+	for {
+		line := rest
+		has_more := false
+		if nl := strings.index_byte(rest, '\n'); nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl + 1:]
+			has_more = true
+		}
+		line = strings.trim_right(line, "\r")
+		if len(line) > CONV_MAX_LINE_BYTES - 3 {
+			prefix := utf8_prefix_max_bytes(line, CONV_MAX_LINE_BYTES - 3)
+			clipped := strings.concatenate({prefix, "…"}, v.allocator)
+			conv_append_line(v, clipped, "", .markdown)
+			delete(clipped, v.allocator)
+		} else {
+			conv_append_line(v, line, "", .markdown)
+		}
+		if !has_more {
+			break
+		}
+	}
 }
 
 conv_append_tool_text :: proc(v: ^Conversation_View, text: string, id: string) {

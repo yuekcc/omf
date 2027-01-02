@@ -297,7 +297,7 @@ sequenceDiagram
 ```
 
 - 事件在 `worker_event_handler` 里克隆字符串并加锁追加到 `pending_events`；`app_pump_events` 与 `pump_buffer` 交换缓冲后逐条 `app_process_ui_event`，避免处理时持锁。
-- 处理映射：`model_call` 切加载动画为 Thinking；`thought_delta` / `reply_delta` 累积到 live 缓冲，`app_pump_events` 末尾重画 live 块；`thought` 截断到预览上限后按全文重画思考块；`reply` 用 `markdown_render_alloc` 渲染成 Markdown 写入会话视图；`tool_start`/`tool_end` 更新工具卡片（头部状态、结果正文、diff 识别、耗时）；`notice`/`error` 追加纯文本；`turn_done` 调 `app_finish_turn`。live 块用 `tui.conv_rewind` 删掉上一次渲染的行再重画，全文事件到达时也用同一位置替换。
+- 处理映射：`model_call` 切加载动画为 Thinking；`thought_delta` / `reply_delta` 累积到 live 缓冲，`app_pump_events` 按 80ms 节流重画 live 块；`thought` 截断到预览上限后按全文重画思考块；`reply` 用 `markdown_render_alloc` 渲染成 Markdown，再以 `.markdown` 行写入会话视图（链接可点击）；`tool_start`/`tool_end` 更新工具卡片（头部状态、结果正文、diff 识别、耗时）；`notice`/`error` 追加纯文本；`turn_done` 调 `app_finish_turn`。live 块用 `tui.conv_rewind` 删掉上一次渲染的行再重画，全文事件到达时也用同一位置替换；没等到全文事件（中断、出错、`context_full`、重试）就丢弃临时行，不留在会话视图里。
 - `app_finish_turn` 按状态处理：`interrupt` 调 `omf.interrupted` 并清中断标志，插入 `[interrupted]`；`error`/`context_full` 显示错误；`done`/`replied` 不重复渲染回复，最终回复已经由 `Reply` 事件写入；其它状态显示 `[harness] <摘要>`。最后检查 `queued`，有排队消息就立刻开始下一回合。
 
 ### 输入与渲染节奏
