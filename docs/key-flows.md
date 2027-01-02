@@ -93,7 +93,7 @@ Skill 查找目录按优先级从低到高：`~/.agents/skills`（仅默认 prof
 
 ## 5. Agent 回合循环（run_turn）
 
-核心是一次 ReAct 循环：`run_turn` 反复调用模型，执行模型请求的工具调用，直到模型不再调用工具、出现终止条件或被中断。不流式、不重试。
+核心是一次 ReAct 循环：`run_turn` 反复调用模型，执行模型请求的工具调用，直到模型不再调用工具、出现终止条件或被中断。模型请求走 SSE 流式，增量通过 `Reply_Delta` / `Thought_Delta` 事件交给宿主，整段结束后再用 `Reply` / `Thought` 发全文。不重试。
 
 ```mermaid
 flowchart TD
@@ -128,7 +128,7 @@ flowchart TD
     IN3 -->|否| INN[追加 harness 提示，继续处理已取出的 item]
     INC -->|否| APP[把 digest.items 追加进 transcript]
     INN --> APP
-    APP --> TXT[有 text 则记 journal，工具调用前发 Reply 事件]
+    APP --> TXT[有 text 则记 journal 并发 Reply 事件]
     TXT --> CALLS{有工具调用?}
     CALLS -->|是| SM[save_mid_turn 先把调用写盘]
     SM --> LOOP[逐个 run_tool_call，每次后 save_mid_turn]
@@ -199,14 +199,14 @@ flowchart LR
 ### 请求构造（provider_body）
 
 - `provider_sendable`：对 `message` 和 `function_call` 类型的 item 去掉 `id` 字段（`store=false` 下不可引用）。
-- 请求体：`model`、`instructions`、`tools`、`store: false`、`stream: false`、可选 `reasoning: {effort}`、`input`。
+- 请求体：`model`、`instructions`、`tools`、`store: false`、`stream: true`、可选 `reasoning: {effort}`、`input`。
 - 特例：模型为 `gpt-6.3-astra` 且 `api_base` 为官方 `https://api.openai.com/v1` 时，把 `instructions` 作为第一条 developer 消息放进 `input` 最前，`instructions` 字段留空，便于复用缓存前缀。
 
 ### 发送与解析
 
-- 使用 `vendor:curl` 的 easy handle 向 `<api_base>/responses` POST JSON。写入回调把响应字节收进 `Curl_Sink`；进度回调检查中断标志，置位时中止传输；设置 `INPROGRESS`/`TIMEOUT_MS`、`FOLLOWLOCATION`、`NOSIGNAL`。
+- 使用 `vendor:curl` 的 easy handle 向 `<api_base>/responses` POST JSON。写入回调把响应字节收进 `Curl_Sink`，同时交给 `SSE_State` 按行解析。第一段字节以 `{` 或 `[` 开头时按普通 JSON 留给 `parse_response`，否则按 SSE 处理：`response.output_text.delta` 转成 `Reply_Delta`，`response.reasoning_summary_text.delta` / `response.reasoning_text.delta` 转成 `Thought_Delta`，`response.completed` / `response.incomplete` / `response.failed` 里的 `response` 对象作为最终回复，`response.output_item.done` 用于缺少终结事件时拼出回复。写入回调也检查中断标志；进度回调同样检查，置位时中止传输；设置 `INPROGRESS`/`TIMEOUT_MS`、`FOLLOWLOCATION`、`NOSIGNAL`。
 - 中断导致失败时返回 `status=0, "interrupted"`；其它传输错误返回 `no answer from <url>: ...`。
-- `parse_response`：HTTP >= 400 直接作为 `Api_Error`；响应不是合法 JSON、不是对象、或含非空 `error` 字段都按失败处理。
+- `parse_response`：HTTP >= 400 直接作为 `Api_Error`；响应不是合法 JSON、不是对象、或含非空 `error` 字段都按失败处理。SSE 下的 `error` 事件和非空 `error` 字段也按失败处理。
 
 ### 回复解析（provider_digest）
 
@@ -296,8 +296,8 @@ sequenceDiagram
 ```
 
 - 事件在 `worker_event_handler` 里克隆字符串并加锁追加到 `pending_events`；`app_pump_events` 与 `pump_buffer` 交换缓冲后逐条 `app_process_ui_event`，避免处理时持锁。
-- 处理映射：`model_call` 切加载动画为 Thinking；`thought` 截断到预览上限后追加思考块；`reply` 用 `markdown_render_alloc` 渲染成 Markdown 写入会话视图；`tool_start`/`tool_end` 更新工具卡片（头部状态、结果正文、diff 识别、耗时）；`notice`/`error` 追加纯文本；`turn_done` 调 `app_finish_turn`。
-- `app_finish_turn` 按状态处理：`interrupt` 调 `omf.interrupted` 并清中断标志，插入 `[interrupted]`；`error`/`context_full` 显示错误；`done`/`replied` 渲染最终回复；其它状态显示 `[harness] <摘要>`。最后检查 `queued`，有排队消息就立刻开始下一回合。
+- 处理映射：`model_call` 切加载动画为 Thinking；`thought_delta` / `reply_delta` 累积到 live 缓冲，`app_pump_events` 末尾重画 live 块；`thought` 截断到预览上限后按全文重画思考块；`reply` 用 `markdown_render_alloc` 渲染成 Markdown 写入会话视图；`tool_start`/`tool_end` 更新工具卡片（头部状态、结果正文、diff 识别、耗时）；`notice`/`error` 追加纯文本；`turn_done` 调 `app_finish_turn`。live 块用 `tui.conv_rewind` 删掉上一次渲染的行再重画，全文事件到达时也用同一位置替换。
+- `app_finish_turn` 按状态处理：`interrupt` 调 `omf.interrupted` 并清中断标志，插入 `[interrupted]`；`error`/`context_full` 显示错误；`done`/`replied` 不重复渲染回复，最终回复已经由 `Reply` 事件写入；其它状态显示 `[harness] <摘要>`。最后检查 `queued`，有排队消息就立刻开始下一回合。
 
 ### 输入与渲染节奏
 
@@ -338,7 +338,7 @@ sequenceDiagram
 - `session/new` 要求绝对路径 cwd，建普通 omf 会话目录（`interactive = true`），支持 `--model` / `--api-base` 覆盖。
 - `session/prompt`：`assemble_prompt` 把 `text`、`resource_link`（`file://` URI 转本地路径）和内嵌文本 `resource` 拼成一条消息，其它块跳过；空文本返回 `-32602`。同一会话已有回合在跑时返回 `-32602`，否则清 `cancel_requested`、置 `busy`，启动 `prompt_worker` 线程，主循环继续读输入以接收取消。
 - `prompt_worker` 在独立 `virtual.Arena` 里重建 agent（空闲会话不保留 transcript），注册 `acp_event_handler`，`omf.start` 后 `omf.submit`；结束前销毁 arena、释放 agent 引用、清 `busy`、减 `active_prompts`。若取消请求早于 agent 创建，创建后立即请求中断。
-- 事件翻译：`Tool_Start` 发 `tool_call`（`status: in_progress`，`rawInput` 为解析后的参数）；`Tool_End` 发 `tool_call_update`（`status: completed`，输出截断到 20000 字节）；`Thought` → `agent_thought_chunk`；`Reply` → `agent_message_chunk`；`Notice`/`Error` 以 `[omf]` / `[omf error]` 前缀作为助手文本块。最后一轮回复不经 `Reply` 事件，worker 直接把 `result.summary` 作为 `agent_message_chunk` 发送。
+- 事件翻译：`Tool_Start` 发 `tool_call`（`status: in_progress`，`rawInput` 为解析后的参数）；`Tool_End` 发 `tool_call_update`（`status: completed`，输出截断到 20000 字节）；`Thought_Delta` / `Reply_Delta` 分别发 `agent_thought_chunk` / `agent_message_chunk` 增量；随后的 `Thought` / `Reply` 全文在已收过同段增量时跳过，没收到增量时按全文发；`Notice`/`Error` 以 `[omf]` / `[omf error]` 前缀作为助手文本块。
 - 结果映射：`interrupt` → `stopReason: "cancelled"` 并调用 `omf.interrupted`，若有进行中的工具调用发一条 `status: failed` 的更新；`stopped_max_turns` → `"max_turn_requests"`；`context_full` → `"max_tokens"`；其它 → `"end_turn"`。`error` 返回 JSON-RPC 错误 `-32603`。
 - `session/cancel` 在 `session.mu` 下请求中断 agent，agent 还没建好就置原子 `cancel_requested`。
 - 未知方法返回 `-32601`；`session/load` 直接回复不支持；JSON 解析失败返回 `-32700`。

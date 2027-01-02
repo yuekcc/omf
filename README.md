@@ -39,7 +39,7 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 - 编辑：Enter 提交；Shift+Enter、Alt+Enter 或行尾 `\` 加 Enter 换行；Tab 补全 `/` 命令和 `/skill:名称`、Enter 接受当前建议；↑/↓ 浏览多行或历史，Ctrl-P/Ctrl-N 或 Alt+↑/↓ 在用户消息间跳转；Ctrl-A/E/B/F、Ctrl-W/U/K、选区复制/剪切（Ctrl-C/Ctrl-X，OSC 52）等常用行编辑键可用。
 - 视图：Ctrl-O 展开/折叠工具输出和思考块；PgUp/PgDn 滚动；Ctrl-F 在输入为空时打开转写搜索，输入字面量、↑/↓ 切换命中、Esc 取消；鼠标可滚轮、拖滚动条、点折叠行、选择文本。支持括号粘贴和 SGR 鼠标。
 - 链接：回复里的网页链接以链接色加下划线显示文字和地址，点击打开默认浏览器；SSH 会话或没有桌面环境时改为把地址复制到剪贴板。终端支持真彩色（`COLORTERM=truecolor` / `24bit`）时用调色板的 RGB 值，否则用最近的颜色。
-- 运行中：模型回合在 worker 线程里执行，界面继续响应；此时 Enter 把新消息排队，当前回合结束后自动提交；Ctrl-C 在空闲时清空输入，在回合运行中中断当前回合；Ctrl-D 在空输入时退出。
+- 运行中：模型回合在 worker 线程里执行，界面继续响应；回复和思考文本随 SSE 增量到达边收边显示，每段结束后按全文重画一次；此时 Enter 把新消息排队，当前回合结束后自动提交；Ctrl-C 在空闲时清空输入，在回合运行中中断当前回合；Ctrl-D 在空输入时退出。
 - 命令：`/help` 打开可滚动帮助对话框；`/status`、`/transcript`、`/skills` 的输出写入会话视图；`/quit`（或 `/exit`、`/q`）退出。
 - Markdown 由 `vendor:commonmark` 解析；终端只负责标题、列表、引用、行内样式、代码块高亮和 GFM 管道表格的布局与配色。
 
@@ -77,7 +77,7 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 | `skills.odin` | SKILL.md front matter、skills 查找顺序、`<available_skills>` 块、`/skill:名称` 展开 |
 | `tools.odin` | bash 工具定义与执行、超时、输出截断 |
 | `shell.odin`, `shell_*.odin` | 找 Git Bash / POSIX shell、把命令交给 bash、Windows Job Object 结束进程树 |
-| `providers.odin` | Responses API 客户端（libcurl）、item 构造与回复解析、空调用补齐 |
+| `providers.odin` | Responses API 客户端（libcurl）、SSE 流式解析、item 构造与回复解析、空调用补齐 |
 | `images.odin` | 消息里的图片路径识别、MIME 嗅探、`data:` URL |
 | `json_util.odin`, `util.odin` | JSON 与文件、时间、格式化的小工具 |
 | `prompt.md` | 内置的系统提示词（编译进二进制，建会话时写进会话目录） |
@@ -142,7 +142,7 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 宿主用 `omf` 时只需要：
 
 - 新建会话时，先调用 `omf.session_create(cwd, interactive)`，再调用 `omf.agent_new(dir, interactive)`。使用已有会话时，把会话目录直接传给 `omf.agent_new(dir, interactive)`。
-- `omf.agent_on_event(&agent, handler, user_data)` 订阅 `omf.Agent_Event`（`Model_Call`、`Tool_Start`、`Tool_End`、`Reply`、`Notice`、`Error`）。SDK 只发事件，不决定怎么显示。
+- `omf.agent_on_event(&agent, handler, user_data)` 订阅 `omf.Agent_Event`（`Model_Call`、`Tool_Start`、`Tool_End`、`Thought`、`Thought_Delta`、`Reply`、`Reply_Delta`、`Notice`、`Error`）。SDK 只发事件，不决定怎么显示。`Reply_Delta` 和 `Thought_Delta` 是流式增量，`Reply` 和 `Thought` 在每段结束后带全文再发一次。
 - `omf.start(&agent)` 读回会话状态、配置和 prompt。
 - `omf.ask(&agent, text)` 添加一条用户消息。
 - `omf.submit(&agent, text)` 添加消息并运行一轮。
@@ -233,7 +233,7 @@ ACP 侧的行为：
 
 ## 实现要点
 
-- 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。不流式、不重试。
+- 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。请求带 `stream: true`，回复增量通过 `Reply_Delta` / `Thought_Delta` 发出；服务直接回 JSON 时照常解析。不重试。
 - 工具调用在执行前先写进 `transcript.json`（`good=false`，不动 `transcript.last_good.json`），每个结果返回后再写一次；进程在一轮中间被杀掉时，恢复后已有的结果还在，没结果的调用补一条错误结果。
 - `incomplete` 回复连续出现 3 次以错误结束；原因是上下文窗口耗尽（`model_context_window_exceeded`、`context_window_exceeded`、`context_length_exceeded`）时立即以 `context_full` 结束，不执行、也不重放回复里不完整的输出。HTTP 413 按请求过大报错并提示图片占用限额，不当成上下文溢出或手动编辑被拒。
 - 直连 OpenAI 官方端点（`https://api.openai.com/v1`）且模型为 `gpt-6.3-astra` 时，固定 instructions 作为第一条 developer 消息放在最前，`instructions` 字段留空，便于复用缓存前缀；其它端点、模型和本地网关保持原样。
@@ -254,7 +254,7 @@ ACP 侧的行为：
 没有的功能：
 
 - 多 provider
-- 流式与 WebSocket
+- WebSocket
 - ChatGPT 登录与鉴权存储
 - 重试与退避
 - 上下文压缩
