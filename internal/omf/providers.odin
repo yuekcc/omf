@@ -140,6 +140,14 @@ curl_progress_cb :: proc "c" (
 	return 0
 }
 
+// OPENAI_API_BASE 是 OpenAI 官方 Responses 端点；固定指令前移只对它生效。
+@(private)
+OPENAI_API_BASE :: "https://api.openai.com/v1"
+
+// CACHE_INSTRUCTIONS_MODEL 是把固定指令放到最前以便复用缓存前缀的模型。
+@(private)
+CACHE_INSTRUCTIONS_MODEL :: "gpt-6.3-astra"
+
 // provider_body 组装一次 Responses API 请求的 JSON 体。
 @(private)
 provider_body :: proc(
@@ -152,7 +160,6 @@ provider_body :: proc(
 	body := new_object(7)
 	body["model"] = json.String(config.model)
 	body["instructions"] = json.String(instructions)
-	body["input"] = array_value(sendable)
 	body["tools"] = json.Value(tools)
 	body["store"] = json.Boolean(false)
 	body["stream"] = json.Boolean(false)
@@ -161,7 +168,38 @@ provider_body :: proc(
 		reasoning["effort"] = json.String(config.reasoning_effort)
 		body["reasoning"] = object_value(reasoning)
 	}
+	// Astra 把顶层 instructions 渲染在最后一条可缓存消息之后；直接连 OpenAI 时
+	// 把它作为第一条 developer 消息放在最前，后续请求可以复用前缀缓存。
+	if config.model == CACHE_INSTRUCTIONS_MODEL && instructions != "" &&
+	   strings.trim_right(config.api_base, "/") == OPENAI_API_BASE {
+		reordered := make([dynamic]json.Value, 0, len(sendable) + 1)
+		append(&reordered, provider_note(instructions))
+		append(&reordered, ..sendable[:])
+		body["input"] = array_value(reordered)
+		body["instructions"] = json.String("")
+	} else {
+		body["input"] = array_value(sendable)
+	}
 	return body
+}
+
+// provider_context_exhausted 报告回复是不是因为输入装不进上下文窗口而不完整。
+// 这种请求没法靠接着写完来修复，不能重放不完整的输出。
+@(private)
+provider_context_exhausted :: proc(resp: json.Value) -> bool {
+	object, ok := object_of(resp)
+	if !ok || obj_string(object, "status", "") != "incomplete" {
+		return false
+	}
+	details, has_details := obj_object(object, "incomplete_details")
+	if !has_details {
+		return false
+	}
+	switch obj_string(details, "reason", "") {
+	case "model_context_window_exceeded", "context_window_exceeded", "context_length_exceeded":
+		return true
+	}
+	return false
 }
 
 // provider_call 发一次请求。失败时返回 Api_Error 与 false，调用方负责把它说给用户。

@@ -35,6 +35,7 @@ STATUS_REPLIED :: "replied"
 STATUS_ERROR :: "error"
 STATUS_MAX_TURNS :: "stopped_max_turns"
 STATUS_INTERRUPT :: "interrupt"
+STATUS_CONTEXT_FULL :: "context_full"
 
 // Meta 是 .state/meta.json 的内容：轮次、token 计数、状态。
 @(private)
@@ -55,6 +56,7 @@ Meta :: struct {
 	session_id:          string,
 	version:             string,
 	elapsed_s:           f64,
+	transcript_sha:      string,
 }
 
 // Event_Kind 是 agent 发出的事件种类。宿主订阅后自行决定怎么显示或记录。
@@ -96,6 +98,8 @@ Agent :: struct {
 	interactive:    bool,
 	transcript_sha: string,
 	saved_len:      int,
+	step_len:       int,                  // 这次模型调用开始时的 saved_len，本轮编辑后的尾巴从这里算
+	has_step_len:   bool,
 	edited_pending: bool,                 // 采纳了手动编辑，但服务还没接受
 	edit_tail:      [dynamic]json.Value, // 不在这次临时编辑里的本轮条目，被拒时补回
 	on_event:       Event_Handler,
@@ -264,6 +268,8 @@ save_transcript :: proc(agent: ^Agent, good: bool = true) -> bool {
 	}
 	agent.transcript_sha = sha256_hex(string(raw))
 	agent.saved_len = len(agent.items)
+	// meta.json 里记下这份 transcript 的摘要，恢复时才能把离线编辑和崩溃留下的未接受状态分开。
+	agent.meta.transcript_sha = agent.transcript_sha
 	// 与 load_state 里的 saved_len 赋值配对：saved_len 永远是"文件里已有的条数"。
 	assert(agent.saved_len == len(agent.items))
 	if good && !agent.edited_pending {
@@ -272,6 +278,7 @@ save_transcript :: proc(agent: ^Agent, good: bool = true) -> bool {
 			warn("[omf] cannot write transcript.last_good.json in", agent.state_dir)
 		}
 	}
+	save_meta(agent)
 	return true
 }
 
@@ -310,10 +317,12 @@ load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 	if digest == agent.transcript_sha {
 		return
 	}
-	tail := ([]json.Value)(nil)
-	if agent.saved_len <= len(agent.items) {
-		tail = agent.items[agent.saved_len:]
+	start := agent.saved_len
+	if mid_turn && agent.has_step_len {
+		start = agent.step_len
 	}
+	start = clamp(start, 0, len(agent.items))
+	tail := agent.items[start:]
 	loaded, items, load_error := parse_transcript(data)
 	if !loaded {
 		agent.transcript_sha = digest
@@ -331,6 +340,20 @@ load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 	if len(items) >= before {
 		extra = items[before:]
 	}
+	// 服务拒绝这次编辑时，恢复最近一次被接受的 transcript 再补上本轮条目。
+	// 第一次采纳时记下本轮条目；后续编辑保留它，免得被拒后丢掉本轮的输出。
+	if !agent.edited_pending {
+		agent.edit_tail = make([dynamic]json.Value, 0, len(tail))
+		append(&agent.edit_tail, ..tail)
+	}
+	// 实时视图里文件已有的条目不再重复；被拒时整份编辑作废，edit_tail 仍保留全部本轮条目。
+	filtered := make([dynamic]json.Value, 0, len(tail))
+	for item in tail {
+		if !items_contain(items, item) {
+			append(&filtered, item)
+		}
+	}
+	tail = filtered[:]
 	append_view := mid_turn && len(extra) > 0 && len(items) >= before && before <= len(agent.items) &&
 		same_items(agent.items[:before], items[:before])
 	if append_view {
@@ -353,9 +376,6 @@ load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 	agent.items = rebuilt
 	agent.transcript_sha = digest
 	agent.meta.transcript_edits += 1
-	// 被服务拒绝时，恢复最近一次被接受的 transcript 再加上这些本轮条目。
-	agent.edit_tail = make([dynamic]json.Value, 0, len(tail))
-	append(&agent.edit_tail, ..tail)
 	agent.edited_pending = true
 	if !append_view {
 		// 文件里现在已有的条数，让保存前再改一次时只取它之后新增的条目。
@@ -383,6 +403,17 @@ load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 		agent,
 		fmt.aprintf("transcript edited by the model: {} -> {} items", before, len(items)),
 	)
+}
+
+// items_contain 报告一段 item 里有没有和 item 结构相同的一条。
+@(private)
+items_contain :: proc(items: []json.Value, item: json.Value) -> bool {
+	for candidate in items {
+		if json_equal(candidate, item) {
+			return true
+		}
+	}
+	return false
 }
 
 // image_message 报告一个 item 是不是只带文字和图片的用户消息（至少一张图片）。
@@ -472,27 +503,40 @@ save_meta :: proc(agent: ^Agent) {
 
 // load_transcript_into 把磁盘上的 transcript.json（坏了就用 last_good）读进 agent。
 // 返回是否存在 transcript.json。
+// transcript.json 的摘要和 meta.json 里记的对不上，说明文件被手动改过：先从 last_good 读，
+// 让下一次 load_transcript_if_edited 把它当普通的手动编辑来采纳，服务拒绝时新消息还能保住。
 @(private)
 load_transcript_into :: proc(agent: ^Agent) -> bool {
 	data, has_transcript := read_bytes(transcript_path(agent))
 	if !has_transcript {
 		return false
 	}
-	loaded, items, _ := parse_transcript(data)
+	good := join_path(agent.state_dir, "transcript.last_good.json")
+	raw := data
+	raw_sha := sha256_hex(string(data))
+	saved_sha := agent.meta.transcript_sha
+	if saved_sha != "" && saved_sha != raw_sha {
+		if good_data, good_ok := read_bytes(good); good_ok {
+			raw = good_data
+			raw_sha = sha256_hex(string(raw))
+		}
+	}
+	loaded, items, _ := parse_transcript(raw)
 	rebuilt := make([dynamic]json.Value, 0, len(items))
 	if loaded {
 		append(&rebuilt, ..items)
-		agent.transcript_sha = sha256_hex(string(data))
-	} else {
+		agent.transcript_sha = raw_sha
+	} else if good_data, good_ok := read_bytes(good); good_ok {
 		// transcript.json 坏了：退回上一份确认可用的。
-		good := join_path(agent.state_dir, "transcript.last_good.json")
-		if good_value, good_ok := read_json_file(good); good_ok {
+		if good_value, parse_ok := json.parse_string(repair_utf8(string(good_data)), .JSON5, true); parse_ok == nil {
 			if good_object, good_is_object := object_of(good_value); good_is_object {
 				if good_items, has_good := obj_array(good_object, "items"); has_good {
 					append(&rebuilt, ..good_items[:])
 				}
 			}
 		}
+		agent.transcript_sha = ""
+	} else {
 		agent.transcript_sha = ""
 	}
 	agent.items = rebuilt
@@ -638,6 +682,12 @@ failure_text :: proc(api_error: Api_Error) -> string {
 			head_of(api_error.body, 1000),
 		)
 	}
+	if api_error.status == 413 {
+		return fmt.aprintf(
+			"the request is too large for the API (HTTP 413): {}. Earlier images count toward the size limit; try fewer or smaller images, or start a new session.",
+			head_of(api_error.body, 1000),
+		)
+	}
 	return fmt.aprintf("the API answered HTTP {}: {}", api_error.status, head_of(api_error.body, 2000))
 }
 
@@ -700,7 +750,6 @@ revert_rejected_edit :: proc(agent: ^Agent, api_error: Api_Error) -> bool {
 	fields["error"] = json.String(detail)
 	agent_journal(agent, "transcript_revert", fields)
 	save_transcript(agent, true)
-	save_meta(agent)
 	return true
 }
 
@@ -744,6 +793,24 @@ filter_removed_reasoning :: proc(items: []json.Value, removed: map[string]bool) 
 
 // --- 循环 ---
 
+// context_full_summary 说明上下文耗尽时停在什么地方。
+@(private)
+context_full_summary :: proc(agent: ^Agent) -> string {
+	return fmt.aprintf(
+		"the context no longer fits the model's window (last request: {} tokens before this turn)",
+		format_commas(agent.meta.last_context_tokens),
+	)
+}
+
+// save_mid_turn 在下一个步骤运行前把工具调用和每个已完成的结果写进 transcript.json。
+// 进程在一轮中间被杀掉时，恢复后能看到哪些调用跑过；还没结果的调用由 provider_pair_calls 补上。
+// good=false 让这份还没被服务接受的中间状态不进入 transcript.last_good.json。
+@(private)
+save_mid_turn :: proc(agent: ^Agent) {
+	load_transcript_if_edited(agent, mid_turn = true)
+	save_transcript(agent, good = false)
+}
+
 // run_turn 调用模型并执行它的工具，直到它不再调用工具为止。
 run_turn :: proc(agent: ^Agent) -> Turn_Result {
 	start_turn := agent.meta.turn
@@ -763,6 +830,8 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 		flush_notes(agent)
 		agent.meta.turn += 1
 		agent_observe(agent, Agent_Event{kind = .Model_Call, turn = agent.meta.turn})
+		agent.step_len = agent.saved_len
+		agent.has_step_len = true
 		resp, api_error, ok := call_model(agent)
 		if !ok {
 			if agent_interrupt_pending(agent) {
@@ -795,6 +864,16 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			response_status = obj_string(response, "status", "")
 		}
 		incomplete := response_status == "incomplete"
+		if provider_context_exhausted(resp) {
+			// 输入已经被接受并计费，但没有可用的助手输出：保存用户消息，不执行也不重放不完整的调用。
+			for item in digest.items {
+				if object, is_object := object_of(item); is_object && obj_string(object, "role", "") == "user" {
+					append_item(agent, item)
+				}
+			}
+			save_transcript(agent, true)
+			return Turn_Result{status = STATUS_CONTEXT_FULL, summary = context_full_summary(agent)}
+		}
 		if len(digest.calls) == 0 && is_blank(digest.text) && !incomplete {
 			// 一次完成的请求也可能什么都没有；重试，但不留一条空的助手回合。
 			empty_replies += 1
@@ -845,6 +924,10 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 				agent_observe(agent, Agent_Event{kind = .Reply, text = digest.text})
 			}
 		}
+		if len(digest.calls) > 0 {
+			// 调用先写进磁盘，再开始执行。
+			save_mid_turn(agent)
+		}
 		for call, index in digest.calls {
 			if agent_interrupt_pending(agent) {
 				return Turn_Result{status = STATUS_INTERRUPT}
@@ -852,6 +935,7 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			if run_tool_call(agent, call, index + 1) {
 				return Turn_Result{status = STATUS_INTERRUPT}
 			}
+			save_mid_turn(agent)
 		}
 		load_transcript_if_edited(agent, mid_turn = true) // 本轮内通过 bash 改过的 transcript 也要采纳
 		line := status_line(agent)
@@ -859,7 +943,6 @@ run_turn :: proc(agent: ^Agent) -> Turn_Result {
 			append(&agent.notes, line)
 		}
 		save_transcript(agent, true)
-		save_meta(agent)
 		agent_log(
 			agent,
 			fmt.aprintf(
@@ -987,7 +1070,6 @@ interrupted :: proc(agent: ^Agent) {
 	agent_journal(agent, "interrupt", new_object(0))
 	agent.meta.status = STATUS_IDLE
 	save_transcript(agent, true)
-	save_meta(agent)
 }
 
 // agent_finish 记下一次运行的最终状态：result.md、journal、meta。
@@ -1003,7 +1085,6 @@ agent_finish :: proc(agent: ^Agent, status: string, summary: string) {
 	fields["summary"] = json.String(head_of(summary, 2000))
 	agent_journal(agent, "finish", fields)
 	save_transcript(agent, true)
-	save_meta(agent)
 	agent_log(agent, fmt.aprintf("finished: {} after {} turns", status, agent.meta.turn))
 }
 
@@ -1048,6 +1129,7 @@ meta_to_json :: proc(meta: Meta) -> json.Object {
 	object["session_id"] = json.String(meta.session_id)
 	object["version"] = json.String(meta.version)
 	object["elapsed_s"] = json.Float(meta.elapsed_s)
+	object["transcript_sha"] = json.String(meta.transcript_sha)
 	return object
 }
 
@@ -1070,5 +1152,6 @@ meta_from_json :: proc(object: json.Object) -> Meta {
 		session_id = obj_string(object, "session_id", ""),
 		version = obj_string(object, "version", ""),
 		elapsed_s = obj_float(object, "elapsed_s", 0),
+		transcript_sha = obj_string(object, "transcript_sha", ""),
 	}
 }

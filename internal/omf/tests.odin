@@ -541,6 +541,7 @@ test_missing_meta_keeps_transcript :: proc(t: ^testing.T) {
 	first.cfg = default_config(home, true)
 	append(&first.items, provider_note("keep me"))
 	testing.expect(t, save_transcript(&first, true))
+	testing.expect(t, os.remove(join_path(first.state_dir, "meta.json")) == nil)
 
 	second := agent_new(home, true)
 	resumed := start(&second)
@@ -1329,4 +1330,260 @@ test_sha256_hex_outlives_temp_allocator :: proc(t: ^testing.T) {
 	mem.dynamic_arena_destroy(&arena)
 	defer delete(digest, context.allocator)
 	testing.expect_value(t, digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+// 目标：离线改过的 transcript.json 在恢复时先当待接受的编辑，不直接覆盖 last_good。
+@(test)
+test_offline_transcript_edit_is_provisional :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-offline-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	first := agent_new(home, true)
+	first.cfg = default_config(home, true)
+	append_item(&first, provider_note("accepted"))
+	testing.expect(t, save_transcript(&first, true))
+
+	write_transcript_labels(transcript_path(&first), []string{"edited offline"})
+
+	resumed := agent_new(home, true)
+	testing.expect(t, start(&resumed))
+	testing.expect_value(t, len(resumed.items), 1)
+	testing.expect_value(t, item_text(resumed.items[0]), "accepted")
+	good_data, good_ok := read_bytes(join_path(resumed.state_dir, "transcript.last_good.json"))
+	testing.expect(t, good_ok)
+	testing.expect_value(t, resumed.transcript_sha, sha256_hex(string(good_data)))
+
+	// 下一轮请求前，离线编辑才被当作手动编辑采纳，服务还没接受。
+	load_transcript_if_edited(&resumed)
+	testing.expect(t, resumed.edited_pending)
+	testing.expect_value(t, item_text(resumed.items[0]), "edited offline")
+	testing.expect(t, save_transcript(&resumed, true))
+	good_value, read_ok := read_json_file(join_path(resumed.state_dir, "transcript.last_good.json"))
+	testing.expect(t, read_ok)
+	good_object, _ := object_of(good_value)
+	good_items, _ := obj_array(good_object, "items")
+	testing.expect_value(t, item_text(good_items[0]), "accepted")
+}
+
+// 目标：一轮中间的编辑被采纳时不重复本轮已经有的条目，被拒时仍保留它们。
+@(test)
+test_mid_turn_edit_dedupes_tail :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-tail-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	agent := agent_new(home, true)
+	agent.cfg = default_config(home, true)
+	append_item(&agent, provider_note("prefix"))
+	testing.expect(t, save_transcript(&agent, true))
+	agent.step_len = agent.saved_len
+	agent.has_step_len = true
+	append_item(&agent, provider_note("turn output"))
+
+	// 编辑器留下了本轮条目，又插了一条自己的。
+	document := new_object(1)
+	edited_items := new_array(3)
+	append(&edited_items, provider_note("prefix"))
+	append(&edited_items, provider_note("turn output"))
+	append(&edited_items, provider_note("edited"))
+	document["items"] = array_value(edited_items)
+	_, written := write_json_file(transcript_path(&agent), document)
+	testing.expect(t, written)
+
+	load_transcript_if_edited(&agent, mid_turn = true)
+	testing.expect(t, agent.edited_pending)
+	testing.expect_value(t, len(agent.items), 3)
+	testing.expect_value(t, item_text(agent.items[0]), "prefix")
+	testing.expect_value(t, item_text(agent.items[1]), "turn output")
+	testing.expect_value(t, item_text(agent.items[2]), "edited")
+	// 被拒时本轮条目还在 edit_tail 里。
+	testing.expect_value(t, len(agent.edit_tail), 1)
+	testing.expect_value(t, item_text(agent.edit_tail[0]), "turn output")
+}
+
+// 目标：工具调用和结果在轮到它们时已经写进 transcript.json。
+@(test)
+test_mid_turn_save_writes_calls_and_results :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-mid-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	defer net.close(server_sock)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+
+	agent := agent_new(home, false)
+	testing.expect(t, !start(&agent))
+	agent.cfg.workdir = workdir
+	agent.cfg.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	agent.cfg.request_timeout_s = 5
+
+	transcript := transcript_path(&agent)
+	slash_path, _ := strings.replace_all(transcript, "\\", "/", context.temp_allocator)
+	first_response := fmt.aprintf(
+		`{{"id":"r1","status":"completed","output":[{{"type":"function_call","id":"fc1","call_id":"call_1","name":"bash","arguments":"{{\"command\":\"grep -q function_call '%s' && echo seen || echo missing\"}}"}}]}}`,
+		slash_path,
+	)
+	second_response :=
+		`{"id":"r2","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
+	responses := [?]string{first_response, second_response}
+	server := Fake_Server{sock = server_sock, responses = responses[:]}
+	server_thread := thread.create_and_start_with_data(&server, serve_fake)
+
+	ask(&agent, "go")
+	result := run_turn(&agent)
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+
+	testing.expect_value(t, result.status, STATUS_DONE)
+	found_output := false
+	for item in agent.items {
+		if item_type(item) != "function_call_output" {
+			continue
+		}
+		object, _ := object_of(item)
+		text := obj_string(object, "output", "")
+		testing.expect(t, strings.contains(text, "seen"))
+		testing.expect(t, !strings.contains(text, "missing"))
+		found_output = true
+	}
+	testing.expect(t, found_output)
+}
+
+// 目标：上下文耗尽时不再执行不完整回复里的工具调用，也不把它记成助手回合。
+@(test)
+test_context_exhaustion_stops_without_running_tools :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-context-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	defer net.close(server_sock)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+	response :=
+		`{"id":"r1","status":"incomplete","incomplete_details":{"reason":"context_length_exceeded"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]},{"type":"function_call","id":"fc1","call_id":"call_1","name":"bash","arguments":"{\"command\":\"echo ran > ran.txt\"}"}]}`
+	responses := [?]string{response}
+	server := Fake_Server{sock = server_sock, responses = responses[:]}
+	server_thread := thread.create_and_start_with_data(&server, serve_fake)
+
+	agent := agent_new(home, false)
+	testing.expect(t, !start(&agent))
+	agent.cfg.workdir = workdir
+	agent.cfg.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	agent.cfg.request_timeout_s = 5
+	ask(&agent, "fit this")
+	result := run_turn(&agent)
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+
+	testing.expect_value(t, result.status, STATUS_CONTEXT_FULL)
+	testing.expect(t, strings.contains(result.summary, "context"))
+	testing.expect(t, !os.is_file(join_path(workdir, "ran.txt")))
+	for item in agent.items {
+		if item_type(item) == "function_call" || item_type(item) == "function_call_output" {
+			testing.expect(t, false)
+		}
+		if item_text(item) == "partial" {
+			testing.expect(t, false)
+		}
+	}
+	found_user := false
+	for item in agent.items {
+		if item_text(item) == "fit this" {
+			found_user = true
+		}
+	}
+	testing.expect(t, found_user)
+}
+
+// 目标：HTTP 413 作为请求过大的错误返回，不会被当成 transcript 被拒而反复重试。
+@(test)
+test_http_413_is_request_too_large :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-413-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	workdir := join_path(home, "work")
+	make_dirs(workdir)
+
+	server_sock, listen_error := net.listen_tcp(
+		net.Endpoint{address = net.IP4_Loopback, port = 0},
+	)
+	testing.expect(t, listen_error == nil)
+	defer net.close(server_sock)
+	bound, bound_error := net.bound_endpoint(server_sock)
+	testing.expect(t, bound_error == nil)
+	responses := [?]string{`{"error":{"message":"payload too large"}}`}
+	statuses := [?]int{413}
+	server := Fake_Server{sock = server_sock, responses = responses[:], statuses = statuses[:]}
+	server_thread := thread.create_and_start_with_data(&server, serve_fake)
+
+	agent := agent_new(home, false)
+	testing.expect(t, !start(&agent))
+	agent.cfg.workdir = workdir
+	agent.cfg.api_base = fmt.aprintf("http://127.0.0.1:{}/v1", bound.port)
+	agent.cfg.request_timeout_s = 5
+	append_item(&agent, provider_note("accepted"))
+	testing.expect(t, save_transcript(&agent, true))
+	write_transcript_labels(transcript_path(&agent), []string{"edited"})
+
+	result := submit(&agent, "too big")
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+
+	testing.expect_value(t, result.status, STATUS_ERROR)
+	testing.expect(t, strings.contains(result.summary, "413"))
+	testing.expect(t, strings.contains(result.summary, "too large"))
+}
+
+// 目标：直接连 OpenAI 的 gpt-6.3-astra 把固定指令放到最前的 developer 消息里。
+@(test)
+test_cache_instructions_for_astra :: proc(t: ^testing.T) {
+	config := default_config("work", false)
+	config.model = "gpt-6.3-astra"
+	config.api_base = "https://api.openai.com/v1/"
+	items := make([dynamic]json.Value, 0, 1)
+	append(&items, provider_user("hi", nil))
+	body := provider_body(config, items[:], tools_array(), "fixed prompt")
+	testing.expect_value(t, obj_string(body, "instructions", "missing"), "")
+	input, has_input := obj_array(body, "input")
+	testing.expect(t, has_input)
+	testing.expect_value(t, len(input), 2)
+	first, _ := object_of(input[0])
+	testing.expect_value(t, obj_string(first, "role", ""), "developer")
+	testing.expect_value(t, item_text(input[0]), "fixed prompt")
+
+	// 其它端点或其它模型保持原来的 instructions 布局。
+	config.api_base = "http://127.0.0.1:8788/v1"
+	body = provider_body(config, items[:], tools_array(), "fixed prompt")
+	testing.expect_value(t, obj_string(body, "instructions", ""), "fixed prompt")
+	input, _ = obj_array(body, "input")
+	testing.expect_value(t, len(input), 1)
+
+	config.model = "deepseek-v4.1-flash"
+	config.api_base = "https://api.openai.com/v1"
+	body = provider_body(config, items[:], tools_array(), "fixed prompt")
+	testing.expect_value(t, obj_string(body, "instructions", ""), "fixed prompt")
+	input, _ = obj_array(body, "input")
+	testing.expect_value(t, len(input), 1)
 }
