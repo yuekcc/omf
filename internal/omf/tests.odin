@@ -1898,3 +1898,52 @@ test_transcript_edit_dedupe_keeps_matching_turn_item :: proc(t: ^testing.T) {
 	testing.expect_value(t, item_text(agent.items[3]), "turn item")
 }
 
+// 目标：SSE 的 error / failed 事件报错，缺终结事件时按 output_index 拼回复，incomplete 识别上下文耗尽。
+@(test)
+test_sse_error_fallback_and_incomplete :: proc(t: ^testing.T) {
+	error_stream := "event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n\n" +
+		"event: error\n" +
+		"data: {\"type\":\"error\",\"message\":\"boom\"}\n\n"
+	log := Delta_Log {
+		reply   = make([dynamic]u8, 0, 8),
+		thought = make([dynamic]u8, 0, 4),
+	}
+	error_state: SSE_State
+	sse_init(&error_state, record_deltas, &log)
+	sse_feed(&error_state, transmute([]byte)error_stream)
+	_, api_error, error_ok := sse_result(&error_state, 200, error_stream)
+	testing.expect(t, !error_ok)
+	testing.expect(t, strings.contains(api_error.body, "boom"))
+	testing.expect_value(t, string(log.reply[:]), "half")
+
+	items_stream := "event: response.output_item.done\n" +
+		"data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}}\n\n" +
+		"event: response.output_item.done\n" +
+		"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]}}\n\n"
+	items_state: SSE_State
+	sse_init(&items_state, nil, nil)
+	sse_feed(&items_state, transmute([]byte)items_stream)
+	items_resp, _, items_ok := sse_result(&items_state, 200, items_stream)
+	testing.expect(t, items_ok)
+	digest := provider_digest(items_resp)
+	testing.expect_value(t, digest.text, "firstsecond")
+
+	failed_stream := "event: response.failed\n" +
+		"data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}\n\n"
+	failed_state: SSE_State
+	sse_init(&failed_state, nil, nil)
+	sse_feed(&failed_state, transmute([]byte)failed_stream)
+	_, failed_error, failed_ok := sse_result(&failed_state, 200, failed_stream)
+	testing.expect(t, !failed_ok)
+	testing.expect(t, strings.contains(failed_error.body, "failed"))
+
+	incomplete_stream := "event: response.incomplete\n" +
+		"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"context_length_exceeded\"},\"output\":[]}}\n\n"
+	incomplete_state: SSE_State
+	sse_init(&incomplete_state, nil, nil)
+	sse_feed(&incomplete_state, transmute([]byte)incomplete_stream)
+	incomplete_resp, _, incomplete_ok := sse_result(&incomplete_state, 200, incomplete_stream)
+	testing.expect(t, incomplete_ok)
+	testing.expect(t, provider_context_exhausted(incomplete_resp))
+}
