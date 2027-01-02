@@ -3,6 +3,7 @@
 package omf
 
 import "base:intrinsics"
+import "core:crypto/sha3"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -26,6 +27,12 @@ NO_RESULT :: "[harness] this tool call has no result: the agent process stopped 
 INTERRUPTED_RESULT :: "[interrupted by the user before this finished]"
 @(private)
 TRANSCRIPT_SHAPE_ERROR :: `expected {"items": [ {...}, ... ]}`
+@(private)
+TRANSCRIPT_HEAD :: string("{\n  \"items\": [")
+@(private)
+TRANSCRIPT_TAIL :: string("\n  ]\n}\n")
+@(private)
+TRANSCRIPT_INDENT :: string("    ")
 
 // 状态字符串：写进 meta.json 和 result.md。
 STATUS_RUNNING :: "running"
@@ -99,6 +106,20 @@ Agent :: struct {
 
 	interactive:    bool,
 	transcript_sha: string,
+	transcript_hash:       sha3.Context,
+	transcript_hash_valid: bool,
+	transcript_file_known: bool,
+	transcript_dirty:      bool,
+	transcript_items:      int,
+	transcript_tail:       i64,
+	transcript_size:       i64,
+	transcript_mtime:      i64,
+	good_known:            bool,
+	good_prefix:           bool,
+	good_items:            int,
+	good_tail:             i64,
+	good_size:             i64,
+	good_mtime:            i64,
 	saved_len:      int,
 	step_len:       int,                  // 这次模型调用开始时的 saved_len，本轮编辑后的尾巴从这里算
 	has_step_len:   bool,
@@ -258,27 +279,232 @@ load_prompt :: proc(agent: ^Agent) {
 	agent.prompt, _ = strings.replace_all(with_path, "{image_part}", IMAGE_PART_NAME)
 }
 
-// save_transcript 重写 transcript.json，记住它的摘要，并在 good 时留一份 last_good。
+// transcript_item_block 把一个 item 编成带 4 空格缩进的多行 JSON，用于插入 items 数组。
+@(private)
+transcript_item_block :: proc(item: json.Value) -> ([]byte, bool) {
+	pretty := json_pretty(item)
+	if pretty == nil {
+		return nil, false
+	}
+	out := make([dynamic]u8, 0, len(pretty) + 64)
+	at_line_start := true
+	for b in pretty {
+		if at_line_start {
+			append(&out, ..transmute([]u8)TRANSCRIPT_INDENT)
+			at_line_start = false
+		}
+		append(&out, b)
+		if b == '\n' {
+			at_line_start = true
+		}
+	}
+	return out[:], true
+}
+
+// transcript_append_suffix 生成从 tail 位置起追加这些 item 需要的字节：分隔符、item 块和收尾后缀。
+@(private)
+transcript_append_suffix :: proc(items: []json.Value, had_items: bool) -> ([]byte, bool) {
+	if len(items) == 0 {
+		return transmute([]byte)TRANSCRIPT_TAIL, true
+	}
+	out := make([dynamic]u8, 0, 1024)
+	separator: string = had_items ? ",\n" : "\n"
+	append(&out, ..transmute([]u8)separator)
+	for item, index in items {
+		if index > 0 {
+			append(&out, ',', '\n')
+		}
+		block, block_ok := transcript_item_block(item)
+		if !block_ok {
+			return nil, false
+		}
+		append(&out, ..block)
+	}
+	append(&out, ..transmute([]u8)TRANSCRIPT_TAIL)
+	return out[:], true
+}
+
+// transcript_document 把全部 item 编成完整的 transcript.json 字节，并返回 tail 偏移。
+@(private)
+transcript_document :: proc(items: []json.Value) -> (raw: []byte, tail: i64, ok: bool) {
+	out := make([dynamic]u8, 0, 1024)
+	append(&out, ..transmute([]u8)TRANSCRIPT_HEAD)
+	if len(items) > 0 {
+		append(&out, '\n')
+		for item, index in items {
+			if index > 0 {
+				append(&out, ',', '\n')
+			}
+			block, block_ok := transcript_item_block(item)
+			if !block_ok {
+				return nil, 0, false
+			}
+			append(&out, ..block)
+		}
+	}
+	tail = i64(len(out))
+	append(&out, ..transmute([]u8)TRANSCRIPT_TAIL)
+	return out[:], tail, true
+}
+
+// transcript_mark_rewrite 标记当前 items 与磁盘内容不再保持前缀关系，下次保存要整份重写。
+@(private)
+transcript_mark_rewrite :: proc(agent: ^Agent) {
+	agent.transcript_dirty = true
+	agent.transcript_file_known = false
+	agent.transcript_hash_valid = false
+	agent.good_prefix = false
+}
+
+// transcript_refresh_stat 记下 transcript.json 的大小和修改时间，供下次比较。
+@(private)
+transcript_refresh_stat :: proc(agent: ^Agent, path: string) -> bool {
+	size, mtime, ok := file_stat(path)
+	if !ok {
+		agent.transcript_file_known = false
+		return false
+	}
+	agent.transcript_size = size
+	agent.transcript_mtime = mtime
+	return true
+}
+
+// transcript_can_append 报告这次保存能不能只往 transcript.json 末尾追加。
+@(private)
+transcript_can_append :: proc(agent: ^Agent, path: string) -> bool {
+	if !agent.transcript_file_known || !agent.transcript_hash_valid || agent.transcript_dirty {
+		return false
+	}
+	if agent.transcript_items > len(agent.items) {
+		return false
+	}
+	size, mtime, ok := file_stat(path)
+	if !ok || size != agent.transcript_size || mtime != agent.transcript_mtime {
+		return false
+	}
+	return true
+}
+
+// transcript_save_full 整份重写 transcript.json，并重置哈希和 tail 记录。
+@(private)
+transcript_save_full :: proc(agent: ^Agent, path: string) -> bool {
+	raw, tail, ok := transcript_document(agent.items[:])
+	if !ok {
+		return false
+	}
+	if !write_bytes_atomic(path, raw) {
+		return false
+	}
+	agent.transcript_items = len(agent.items)
+	agent.transcript_tail = tail
+	agent.transcript_size = i64(len(raw))
+	// 哈希只维护收尾后缀之前的内容，算摘要时再补上后缀；追加时不用回退旧后缀。
+	sha3.init_256(&agent.transcript_hash)
+	sha3.update(&agent.transcript_hash, raw[:tail])
+	agent.transcript_hash_valid = true
+	agent.transcript_sha = sha3_digest_with_hex(&agent.transcript_hash, TRANSCRIPT_TAIL)
+	agent.transcript_file_known = strings.has_suffix(string(raw), TRANSCRIPT_TAIL)
+	agent.transcript_dirty = false
+	if !transcript_refresh_stat(agent, path) {
+		return true
+	}
+	return true
+}
+
+// transcript_save_append 把新 item 追加到 transcript.json 末尾。
+@(private)
+transcript_save_append :: proc(agent: ^Agent, path: string) -> bool {
+	new_items := agent.items[agent.transcript_items:]
+	if len(new_items) == 0 {
+		return true
+	}
+	suffix, ok := transcript_append_suffix(new_items, agent.transcript_items > 0)
+	if !ok {
+		return false
+	}
+	if !write_suffix_at(path, agent.transcript_tail, suffix) {
+		return false
+	}
+	new_tail := agent.transcript_tail + i64(len(suffix)) - i64(len(TRANSCRIPT_TAIL))
+	sha3.update(&agent.transcript_hash, suffix[:len(suffix) - len(TRANSCRIPT_TAIL)])
+	agent.transcript_sha = sha3_digest_with_hex(&agent.transcript_hash, TRANSCRIPT_TAIL)
+	agent.transcript_items = len(agent.items)
+	agent.transcript_tail = new_tail
+	agent.transcript_size = new_tail + i64(len(TRANSCRIPT_TAIL))
+	return transcript_refresh_stat(agent, path)
+}
+
+// save_last_good 更新上一次被服务接受的 transcript 备份；能追加时只写新增 item。
+@(private)
+save_last_good :: proc(agent: ^Agent) {
+	good_path := join_path(agent.state_dir, "transcript.last_good.json")
+	if agent.good_known && agent.good_prefix && agent.good_items <= len(agent.items) {
+		size, mtime, ok := file_stat(good_path)
+		if ok && size == agent.good_size && mtime == agent.good_mtime {
+			new_items := agent.items[agent.good_items:]
+			if len(new_items) == 0 {
+				return
+			}
+			suffix, suffix_ok := transcript_append_suffix(new_items, agent.good_items > 0)
+			if suffix_ok && write_suffix_at(good_path, agent.good_tail, suffix) {
+				new_tail := agent.good_tail + i64(len(suffix)) - i64(len(TRANSCRIPT_TAIL))
+				agent.good_items = len(agent.items)
+				agent.good_tail = new_tail
+				agent.good_size = new_tail + i64(len(TRANSCRIPT_TAIL))
+				if good_size, good_mtime, good_stat := file_stat(good_path); good_stat {
+					agent.good_size = good_size
+					agent.good_mtime = good_mtime
+					return
+				}
+			}
+		}
+	}
+	raw, tail, encode_ok := transcript_document(agent.items[:])
+	if !encode_ok {
+		warn("[omf] cannot encode transcript.last_good.json in", agent.state_dir)
+		agent.good_known = false
+		return
+	}
+	if !write_bytes_atomic(good_path, raw) {
+		warn("[omf] cannot write transcript.last_good.json in", agent.state_dir)
+		agent.good_known = false
+		return
+	}
+	agent.good_items = len(agent.items)
+	agent.good_tail = tail
+	agent.good_size = i64(len(raw))
+	agent.good_known = strings.has_suffix(string(raw), TRANSCRIPT_TAIL)
+	agent.good_prefix = true
+	if good_size, good_mtime, good_stat := file_stat(good_path); good_stat {
+		agent.good_size = good_size
+		agent.good_mtime = good_mtime
+	} else {
+		agent.good_known = false
+	}
+}
+
+// save_transcript 写 transcript.json。正常路径只追加新 item，结构变化时整份重写。
 // 手动编辑还没被服务接受时（edited_pending），不改写 last_good，免得被拒后没东西可恢复。
 save_transcript :: proc(agent: ^Agent, good: bool = true) -> bool {
-	document := new_object(1)
-	document["items"] = array_value(agent.items)
-	raw, ok := write_json_file(transcript_path(agent), document)
-	if !ok {
+	path := transcript_path(agent)
+	written := false
+	if transcript_can_append(agent, path) {
+		written = transcript_save_append(agent, path)
+	}
+	if !written {
+		written = transcript_save_full(agent, path)
+	}
+	if !written {
 		warn("[omf] cannot write transcript.json in", agent.home)
 		return false
 	}
-	agent.transcript_sha = sha256_hex(string(raw))
 	agent.saved_len = len(agent.items)
 	// meta.json 里记下这份 transcript 的摘要，恢复时才能把离线编辑和崩溃留下的未接受状态分开。
 	agent.meta.transcript_sha = agent.transcript_sha
 	// 与 load_state 里的 saved_len 赋值配对：saved_len 永远是"文件里已有的条数"。
 	assert(agent.saved_len == len(agent.items))
 	if good && !agent.edited_pending {
-		good_path := join_path(agent.state_dir, "transcript.last_good.json")
-		if !write_bytes_atomic(good_path, raw) {
-			warn("[omf] cannot write transcript.last_good.json in", agent.state_dir)
-		}
+		save_last_good(agent)
 	}
 	save_meta(agent)
 	return true
@@ -311,12 +537,21 @@ flush_notes :: proc(agent: ^Agent) {
 @(private)
 load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 	path := transcript_path(agent)
+	if agent.transcript_file_known && agent.transcript_hash_valid {
+		if size, mtime, stat_ok := file_stat(path); stat_ok && size == agent.transcript_size && mtime == agent.transcript_mtime {
+			return
+		}
+	}
 	data, ok := read_bytes(path)
 	if !ok {
 		return
 	}
-	digest := sha256_hex(string(data))
+	digest := sha3_hex(string(data))
 	if digest == agent.transcript_sha {
+		if size, mtime, stat_ok := file_stat(path); stat_ok {
+			agent.transcript_size = size
+			agent.transcript_mtime = mtime
+		}
 		return
 	}
 	start := agent.saved_len
@@ -328,6 +563,7 @@ load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 	loaded, items, load_error := parse_transcript(data)
 	if !loaded {
 		agent.transcript_sha = digest
+		transcript_mark_rewrite(agent)
 		append(
 			&agent.notes,
 			fmt.aprintf(
@@ -377,6 +613,7 @@ load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 	}
 	agent.items = rebuilt
 	agent.transcript_sha = digest
+	transcript_mark_rewrite(agent)
 	agent.meta.transcript_edits += 1
 	agent.edited_pending = true
 	if !append_view {
@@ -514,13 +751,32 @@ load_transcript_into :: proc(agent: ^Agent) -> bool {
 		return false
 	}
 	good := join_path(agent.state_dir, "transcript.last_good.json")
-	raw := data
-	raw_sha := sha256_hex(string(data))
+	has_tail := strings.has_suffix(string(data), TRANSCRIPT_TAIL)
+	tail_offset := i64(len(data)) - i64(len(TRANSCRIPT_TAIL))
+	data_ctx: sha3.Context
+	sha3.init_256(&data_ctx)
+	data_sha := ""
+	if has_tail {
+		sha3.update(&data_ctx, data[:tail_offset])
+		data_sha = sha3_digest_with_hex(&data_ctx, TRANSCRIPT_TAIL)
+	} else {
+		sha3.update(&data_ctx, data)
+		data_sha = sha3_digest_hex(&data_ctx)
+	}
 	saved_sha := agent.meta.transcript_sha
-	if saved_sha != "" && saved_sha != raw_sha {
+	mismatch := saved_sha != "" && saved_sha != data_sha
+	if mismatch && sha256_hex(string(data)) == saved_sha {
+		// 旧版本 meta.json 里存的是 SHA-256，内容没变就按未修改处理。
+		mismatch = false
+	}
+	raw := data
+	raw_sha := data_sha
+	used_good := false
+	if mismatch {
 		if good_data, good_ok := read_bytes(good); good_ok {
 			raw = good_data
-			raw_sha = sha256_hex(string(raw))
+			raw_sha = sha3_hex(string(raw))
+			used_good = true
 		}
 	}
 	loaded, items, _ := parse_transcript(raw)
@@ -543,6 +799,18 @@ load_transcript_into :: proc(agent: ^Agent) -> bool {
 	}
 	agent.items = rebuilt
 	agent.saved_len = len(agent.items)
+	if loaded && !used_good && has_tail {
+		agent.transcript_hash = data_ctx
+		agent.transcript_hash_valid = true
+		agent.transcript_items = len(agent.items)
+		agent.transcript_dirty = false
+		agent.transcript_file_known = true
+		agent.transcript_tail = tail_offset
+		agent.good_prefix = false
+		transcript_refresh_stat(agent, transcript_path(agent))
+	} else {
+		transcript_mark_rewrite(agent)
+	}
 	return true
 }
 
@@ -582,6 +850,7 @@ start :: proc(agent: ^Agent) -> bool {
 	if resumed {
 		repaired := provider_pair_calls(&agent.items, NO_RESULT)
 		if repaired > 0 {
+			transcript_mark_rewrite(agent)
 			append(
 				&agent.notes,
 				NOTE_RESUME_REPAIRED,
@@ -752,6 +1021,7 @@ revert_rejected_edit :: proc(agent: ^Agent, api_error: Api_Error) -> bool {
 	agent.items = rebuilt
 	agent.edited_pending = false
 	clear(&agent.edit_tail)
+	transcript_mark_rewrite(agent)
 	detail := head_of(api_error.body, 1500)
 	append(
 		&agent.notes,
@@ -788,6 +1058,7 @@ prune_removed_reasoning :: proc(agent: ^Agent, entries: []json.Value) {
 	if agent.edited_pending && len(agent.edit_tail) > 0 {
 		agent.edit_tail = filter_removed_reasoning(agent.edit_tail[:], removed)
 	}
+	transcript_mark_rewrite(agent)
 }
 
 // filter_removed_reasoning 返回去掉指定 id 的 reasoning item 后的列表。

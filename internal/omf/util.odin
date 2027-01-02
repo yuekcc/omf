@@ -5,6 +5,7 @@
 package omf
 
 import "core:crypto/hash"
+import "core:crypto/sha3"
 import "core:encoding/hex"
 import "core:fmt"
 import "core:io"
@@ -195,6 +196,51 @@ write_bytes_atomic :: proc(path: string, data: []byte) -> bool {
 	}
 }
 
+// write_suffix_once 从 offset 处写入 data，并把文件截到新长度。
+@(private)
+write_suffix_once :: proc(path: string, offset: i64, data: []byte) -> (bool, os.Error) {
+	file, open_error := os.open(path, {.Write})
+	if open_error != nil {
+		return false, open_error
+	}
+	defer os.close(file)
+	if _, seek_error := os.seek(file, offset, .Start); seek_error != nil {
+		return false, seek_error
+	}
+	written := 0
+	for written < len(data) {
+		count, write_error := os.write(file, data[written:])
+		if write_error != nil {
+			return false, write_error
+		}
+		written += count
+	}
+	if truncate_error := os.truncate(file, offset + i64(len(data))); truncate_error != nil {
+		return false, truncate_error
+	}
+	return true, nil
+}
+
+// write_suffix_at 覆盖文件 offset 之后的内容并截断；Windows 上被占用时重试。
+@(private)
+write_suffix_at :: proc(path: string, offset: i64, data: []byte) -> bool {
+	when ODIN_OS == .Windows {
+		for attempt in 0 ..< 40 {
+			ok, err := write_suffix_once(path, offset, data)
+			if ok {
+				return true
+			}
+			if !is_permission_error(err) {
+				return false
+			}
+			time.sleep(5 * time.Millisecond if attempt < 20 else 20 * time.Millisecond)
+		}
+		return false
+	}
+	ok, _ := write_suffix_once(path, offset, data)
+	return ok
+}
+
 // write_text 覆盖写一个文件。
 @(private)
 write_text :: proc(path: string, text: string) -> bool {
@@ -223,6 +269,16 @@ file_size :: proc(path: string) -> (i64, bool) {
 	return info.size, true
 }
 
+// file_stat 返回文件字节数和修改时间；用来判断文件是否被别的进程改过。
+@(private)
+file_stat :: proc(path: string) -> (size: i64, mtime_ns: i64, ok: bool) {
+	info, err := os.stat(path, context.temp_allocator)
+	if err != nil {
+		return 0, 0, false
+	}
+	return info.size, time.to_unix_nanoseconds(info.modification_time), true
+}
+
 // join_path 拼接路径片段。
 @(private)
 join_path :: proc(parts: ..string) -> string {
@@ -239,7 +295,39 @@ absolute_path :: proc(path: string) -> string {
 	return abs
 }
 
-// sha256_hex 返回内容的 SHA-256 十六进制摘要，用来判断 transcript 有没有被改过。
+// sha3_hex 返回内容的 SHA3-256 十六进制摘要，用来判断 transcript 有没有被改过。
+@(private)
+sha3_hex :: proc(data: string) -> string {
+	ctx: sha3.Context
+	sha3.init_256(&ctx)
+	sha3.update(&ctx, transmute([]byte)data)
+	return sha3_digest_hex(&ctx)
+}
+
+// sha3_digest_hex 从 SHA3 上下文取出摘要，不改变上下文状态。
+@(private)
+sha3_digest_hex :: proc(ctx: ^sha3.Context) -> string {
+	return sha3_digest_with_hex(ctx, "")
+}
+
+// sha3_digest_with_hex 在上下文已有内容后面接上 suffix，再取出摘要，不改变原上下文。
+@(private)
+sha3_digest_with_hex :: proc(ctx: ^sha3.Context, suffix: string) -> string {
+	copy: sha3.Context
+	sha3.clone(&copy, ctx)
+	if len(suffix) > 0 {
+		sha3.update(&copy, transmute([]byte)suffix)
+	}
+	digest: [sha3.DIGEST_SIZE_256]byte
+	sha3.final(&copy, digest[:])
+	encoded, err := hex.encode(digest[:], context.allocator)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+// sha256_hex 只用于识别旧版本 meta.json 里保存的 SHA-256 摘要。
 @(private)
 sha256_hex :: proc(data: string) -> string {
 	digest := hash.hash_string(.SHA256, data, context.temp_allocator)
