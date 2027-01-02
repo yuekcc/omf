@@ -489,6 +489,8 @@ prompt_stop_reason :: proc(status: string) -> string {
 		return "cancelled"
 	case omf.STATUS_MAX_TURNS:
 		return "max_turn_requests"
+	case omf.STATUS_CONTEXT_FULL:
+		return "max_tokens"
 	case:
 		return "end_turn"
 	}

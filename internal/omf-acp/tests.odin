@@ -77,6 +77,7 @@ test_prompt_stop_reason :: proc(t: ^testing.T) {
 	testing.expect_value(t, prompt_stop_reason(omf.STATUS_DONE), "end_turn")
 	testing.expect_value(t, prompt_stop_reason(omf.STATUS_INTERRUPT), "cancelled")
 	testing.expect_value(t, prompt_stop_reason(omf.STATUS_MAX_TURNS), "max_turn_requests")
+	testing.expect_value(t, prompt_stop_reason(omf.STATUS_CONTEXT_FULL), "max_tokens")
 }
 
 // 目标：思考摘要的 session/update 载荷是 agent_thought_chunk + text 内容块。
