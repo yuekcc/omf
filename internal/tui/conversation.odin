@@ -259,6 +259,44 @@ conv_end :: proc(v: ^Conversation_View) -> int {
 	return v.first_id + len(v.lines)
 }
 
+// conv_normalize 把环形缓冲整理回从物理下标 0 开始的顺序。
+@(private)
+conv_normalize :: proc(v: ^Conversation_View) {
+	if v.first == 0 {
+		return
+	}
+	ordered := make([dynamic]Conv_Line, 0, v.max_lines_cap, v.allocator)
+	for id in v.first_id ..< conv_end(v) {
+		append(&ordered, v.lines[conv_line_slot(v, id)])
+	}
+	delete(v.lines)
+	v.lines = ordered
+	v.first = 0
+}
+
+// conv_rewind 删掉 id 及其之后的行，供宿主重画流式输出块。
+conv_rewind :: proc(v: ^Conversation_View, id: int) {
+	target := max(id, v.first_id)
+	if target >= conv_end(v) {
+		return
+	}
+	conv_normalize(v)
+	for conv_end(v) > target {
+		last := len(v.lines) - 1
+		conv_line_deinit(&v.lines[last], v.allocator)
+		resize(&v.lines, last)
+	}
+	if hit, ok := v.search_hit_row.?; ok && hit >= conv_end(v) {
+		v.search_hit_row = nil
+	}
+	if nav, ok := v.user_nav_row.?; ok && nav >= conv_end(v) {
+		v.user_nav_row = nil
+	}
+	if anchor, ok := v.anchor.?; ok && anchor > target {
+		v.anchor = target
+	}
+}
+
 conv_page_end :: proc(v: ^Conversation_View) -> int {
 	anchor, has_anchor := v.anchor.?
 	base := has_anchor ? max(anchor, v.first_id) : conv_end(v)
