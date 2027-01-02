@@ -38,6 +38,7 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 
 - 编辑：Enter 提交；Shift+Enter、Alt+Enter 或行尾 `\` 加 Enter 换行；Tab 补全 `/` 命令和 `/skill:名称`、Enter 接受当前建议；↑/↓ 浏览多行或历史，Ctrl-P/Ctrl-N 或 Alt+↑/↓ 在用户消息间跳转；Ctrl-A/E/B/F、Ctrl-W/U/K、选区复制/剪切（Ctrl-C/Ctrl-X，OSC 52）等常用行编辑键可用。
 - 视图：Ctrl-O 展开/折叠工具输出和思考块；PgUp/PgDn 滚动；Ctrl-F 在输入为空时打开转写搜索，输入字面量、↑/↓ 切换命中、Esc 取消；鼠标可滚轮、拖滚动条、点折叠行、选择文本。支持括号粘贴和 SGR 鼠标。
+- 链接：回复里的网页链接以链接色加下划线显示文字和地址，点击打开默认浏览器；SSH 会话或没有桌面环境时改为把地址复制到剪贴板。终端支持真彩色（`COLORTERM=truecolor` / `24bit`）时用调色板的 RGB 值，否则用最近的颜色。
 - 运行中：模型回合在 worker 线程里执行，界面继续响应；此时 Enter 把新消息排队，当前回合结束后自动提交；Ctrl-C 在空闲时清空输入，在回合运行中中断当前回合；Ctrl-D 在空输入时退出。
 - 命令：`/help` 打开可滚动帮助对话框；`/status`、`/transcript`、`/skills` 的输出写入会话视图；`/quit`（或 `/exit`、`/q`）退出。
 - Markdown 由 `vendor:commonmark` 解析；终端只负责标题、列表、引用、行内样式、代码块高亮和 GFM 管道表格的布局与配色。
@@ -99,6 +100,7 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 | `interrupt.odin` | 当前会话与 Ctrl-C 中断标志，`set_active_agent` 与 `on_sigint` |
 | `console_windows.odin` | Windows 控制台绑定（`AttachConsole` / `AllocConsole`）、UTF-8 代码页与控制台事件处理程序 |
 | `signal_posix.odin` | POSIX 上的 Ctrl-C 信号处理程序（`core:sys/posix`） |
+| `link_windows.odin`, `link_posix.odin` | 点击网页链接时用系统浏览器打开；SSH 或无桌面时返回失败，由应用层复制地址 |
 | `tests.odin` | 本层的 `@(test)` 小测试：参数解析、渲染清洗、headless 续会话、信号处理、skills 横幅和交互界面流程 |
 
 ### `internal/tui`（全屏终端界面组件，包名 `tui`）
@@ -115,6 +117,7 @@ odin build cmd/omf-acp -collection:omf=internal -out:omf-acp.exe     # ACP 适�
 | `editor.odin`, `prompt_layout.odin` | 自研输入区：多行编辑、历史、选区和补全弹窗接入；输入行布局 |
 | `autocomplete.odin` | `/` 命令与 `/skill:名称`、`@` 文件路径补全弹窗 |
 | `markdown.odin`, `diff_view.odin`, `tool_card.odin`, `search.odin`, `dialog.odin`, `chrome.odin` | 对话视图组件：Markdown 渲染、diff、工具卡片、搜索、对话框、通用加载动画和页脚 |
+| `links.odin` | Markdown 网页链接标记、对话行内的可点击列范围和链接地址提取 |
 | `theme.odin`, `text_selection.odin`, `mouse.odin`, `mouse_interaction.odin` | 语义配色、文本选择高亮、鼠标与增强按键解析和交互 |
 | `tests.odin` | 组件侧的 `@(test)` 小测试：终端工具、输入、补全、Markdown、会话视图，不依赖 `omf` |
 
@@ -187,12 +190,12 @@ ACP 侧的行为：
 | `config.json` | 模型、api_base、api_key、workdir、超时等，启动时读一次 |
 | `task.md` | headless 运行的任务 |
 | `session.json` | 会话 id、cwd、创建时间 |
-| `transcript.json` | 发给模型的 items，每轮后重写。SDK 会在下一次请求前采纳手动改动 |
+| `transcript.json` | 发给模型的 items，每轮以及每个工具调用和结果之后重写。SDK 会在下一次请求前采纳手动改动 |
 | `log/journal.jsonl` | 每次模型调用、工具调用、中断等事件 |
 | `log/harness.log` | 供用户阅读的时间线 |
 | `log/outputs/` | bash 的完整输出（transcript 里过长时中段被截断） |
 | `log/result.md` | headless 运行的最终状态与回复 |
-| `.state/meta.json` | turn、token、状态计数 |
+| `.state/meta.json` | turn、token、状态计数，以及最近一次写入的 transcript 摘要 |
 | `.state/transcript.last_good.json` | 上一次被服务接受的 transcript（手动编辑在接受前不改写它） |
 | `.state/last_error.txt` | 断言失败时的诊断 |
 
@@ -230,12 +233,16 @@ ACP 侧的行为：
 ## 实现要点
 
 - 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。不流式、不重试。
+- 工具调用在执行前先写进 `transcript.json`（`good=false`，不动 `transcript.last_good.json`），每个结果返回后再写一次；进程在一轮中间被杀掉时，恢复后已有的结果还在，没结果的调用补一条错误结果。
+- `incomplete` 回复连续出现 3 次以错误结束；原因是上下文窗口耗尽（`model_context_window_exceeded`、`context_window_exceeded`、`context_length_exceeded`）时立即以 `context_full` 结束，不执行、也不重放回复里不完整的输出。HTTP 413 按请求过大报错并提示图片占用限额，不当成上下文溢出或手动编辑被拒。
+- 直连 OpenAI 官方端点（`https://api.openai.com/v1`）且模型为 `gpt-6.3-astra` 时，固定 instructions 作为第一条 developer 消息放在最前，`instructions` 字段留空，便于复用缓存前缀；其它端点、模型和本地网关保持原样。
 - HTTP 请求使用 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。程序通过 libcurl 的进度回调结束正在等待的请求。
 - 内存：`omf` 里都用默认分配器分配、不逐个释放。`tui` 的会话 ring 按上限淘汰旧行并释放对应字符串，渲染帧使用临时分配器并在每帧结束释放。`omf-acp` 每次 prompt 在独立 arena 里重建 agent，回合结束后整体释放。空闲会话只保留目录和 id。运行测试时加 `-define:ODIN_TEST_TRACK_MEMORY=false`，否则会报泄漏。
-- Ctrl-C：宿主（`omf-tui` 的 `install_interrupt_handler`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式以退出码 130 退出。全屏 TUI 在 raw 模式下把 Ctrl-C 当普通按键（`0x03`）解码：回合运行中中断当前回合并保留草稿，空闲时清空输入；外部信号仍然通过处理程序置中断标志。在 Windows 上 raw 模式会切到 UTF-8 代码页并启用 VT 输入；退出时恢复控制台模式、备用屏、鼠标和光标。
+- Ctrl-C：宿主（`omf-tui` 的 `install_interrupt_handler`）在 POSIX 上用 `core:sys/posix` 的 `signal`，在 Windows 上用 `SetConsoleCtrlHandler`，调用 `omf.agent_request_interrupt`。模型请求和 bash 轮询都会检查它。中断后，`omf-tui` 按正常流程补齐缺失的工具结果，并把状态改回 idle。headless 模式在中断时以退出码 130 退出，错误、`max_turns` 和 `context_full` 以 1 退出。全屏 TUI 在 raw 模式下把 Ctrl-C 当普通按键（`0x03`）解码：回合运行中中断当前回合并保留草稿，空闲时清空输入；外部信号仍然通过处理程序置中断标志。在 Windows 上 raw 模式会切到 UTF-8 代码页并启用 VT 输入；退出时恢复控制台模式、备用屏、鼠标和光标。
 - 终止进程：超时或中断时，Windows 上命令放在 Job Object 里，`TerminateJobObject` 连同子进程一起结束（分配 Job 失败时退回 `taskkill /T`）；POSIX 上 `os.process_kill` 只终止 shell 本身，要运行长时间任务时请自行用 nohup 在后台启动它，并把输出写到日志文件。
 - Windows 上的 bash：命令不作为 `bash -lc` 的参数直接传（Git Bash 会合并引号里的反斜杠），而是放进 `__OMF_COMMAND` 环境变量再 `eval`；超过 30000 个 UTF-16 码元时写临时脚本文件。启动 bash 时设 `CHERE_INVOKING=1`，登录 profile 不会切走 workdir。
-- 手动编辑 transcript：服务接受前不改写 `transcript.last_good.json`；服务拒绝（HTTP 400，或 422 且诊断指向输入内容结构）时恢复上次被接受的版本，接上本轮新加的条目后重试一次。本轮工具执行后只在末尾追加图片的编辑接在本轮输出之后，保持已有 reasoning 的前缀不变。
+- 手动编辑 transcript：服务接受前不改写 `transcript.last_good.json`；服务拒绝（HTTP 400，或 422 且诊断指向输入内容结构）时恢复上次被接受的版本，接上本轮新加的条目后重试一次。本轮工具执行后只在末尾追加图片的编辑接在本轮输出之后，保持已有 reasoning 的前缀不变；本轮已经有的条目在被采纳的编辑里重复出现时只在实时视图里去掉一次，被拒时仍随本轮条目补回。
+- 离线编辑：恢复会话时，`transcript.json` 的摘要和 `meta.json` 里记的不一致就先从 `transcript.last_good.json` 读，下一次请求前再按手动编辑采纳；服务拒绝时新加的对话消息仍能保住。
 - Responses 回复：保留 message 的 `phase`；`input_transformations` 里标为 `removed` 的 reasoning item 从 transcript 中删掉并记入 journal。
 - Windows 文件与终端：原子写改名和读取在文件被其它进程短暂占用时重试；启动时把控制台输入输出代码页设为 UTF-8，避免中文乱码。
 - 崩溃诊断：断言失败或越界访问时，宿主设置的断言处理程序往 `.state/last_error.txt` 写一行诊断。随后程序按默认方式崩溃。
