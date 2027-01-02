@@ -191,13 +191,13 @@ ACP 侧的行为：
 | `config.json` | 模型、api_base、api_key、workdir、超时等，启动时读一次 |
 | `task.md` | headless 运行的任务 |
 | `session.json` | 会话 id、cwd、创建时间 |
-| `transcript.json` | 发给模型的 items，每轮以及每个工具调用和结果之后重写。SDK 会在下一次请求前采纳手动改动 |
+| `transcript.json` | 发给模型的 items。正常保存只把新增条目追加到文件末尾，结构变化时才整份重写。SDK 会在下一次请求前采纳手动改动 |
 | `log/journal.jsonl` | 每次模型调用、工具调用、中断等事件 |
 | `log/harness.log` | 供用户阅读的时间线 |
 | `log/outputs/` | bash 的完整输出（transcript 里过长时中段被截断） |
 | `log/result.md` | headless 运行的最终状态与回复 |
 | `.state/meta.json` | turn、token、状态计数，以及最近一次写入的 transcript 摘要 |
-| `.state/transcript.last_good.json` | 上一次被服务接受的 transcript（手动编辑在接受前不改写它） |
+| `.state/transcript.last_good.json` | 上一次被服务接受的 transcript（随新增条目增量更新，手动编辑在接受前不改写它） |
 | `.state/last_error.txt` | 断言失败时的诊断 |
 
 ## Skills
@@ -234,7 +234,7 @@ ACP 侧的行为：
 ## 实现要点
 
 - 单一 ReAct 循环：模型不再调用工具时这一轮就结束了，没有别的规则替它做这个决定。请求带 `stream: true`，回复增量通过 `Reply_Delta` / `Thought_Delta` 发出；服务直接回 JSON 时照常解析。不重试。
-- 工具调用在执行前先写进 `transcript.json`（`good=false`，不动 `transcript.last_good.json`），每个结果返回后再写一次；进程在一轮中间被杀掉时，恢复后已有的结果还在，没结果的调用补一条错误结果。
+- 工具调用在执行前先写进 `transcript.json`（`good=false`，不动 `transcript.last_good.json`），每个结果返回后再写一次。保存只追加新增 item，不序列化旧内容；采纳手动编辑、拒绝后恢复、删除 reasoning、记录修复这几类结构变化才整份重写。进程在一轮中间被杀掉时，恢复后已有的结果还在，没结果的调用补一条错误结果。
 - `incomplete` 回复连续出现 3 次以错误结束；原因是上下文窗口耗尽（`model_context_window_exceeded`、`context_window_exceeded`、`context_length_exceeded`）时立即以 `context_full` 结束，不执行、也不重放回复里不完整的输出。HTTP 413 按请求过大报错并提示图片占用限额，不当成上下文溢出或手动编辑被拒。
 - 直连 OpenAI 官方端点（`https://api.openai.com/v1`）且模型为 `gpt-6.3-astra` 时，固定 instructions 作为第一条 developer 消息放在最前，`instructions` 字段留空，便于复用缓存前缀；其它端点、模型和本地网关保持原样。
 - HTTP 请求使用 `vendor:curl`（libcurl，Windows 上链接 vendor 里自带的静态库）。程序通过 libcurl 的进度回调结束正在等待的请求。
@@ -243,7 +243,7 @@ ACP 侧的行为：
 - 终止进程：超时或中断时，Windows 上命令放在 Job Object 里，`TerminateJobObject` 连同子进程一起结束（分配 Job 失败时退回 `taskkill /T`）；POSIX 上 `os.process_kill` 只终止 shell 本身，要运行长时间任务时请自行用 nohup 在后台启动它，并把输出写到日志文件。
 - Windows 上的 bash：命令不作为 `bash -lc` 的参数直接传（Git Bash 会合并引号里的反斜杠），而是放进 `__OMF_COMMAND` 环境变量再 `eval`；超过 30000 个 UTF-16 码元时写临时脚本文件。启动 bash 时设 `CHERE_INVOKING=1`，登录 profile 不会切走 workdir。
 - 手动编辑 transcript：服务接受前不改写 `transcript.last_good.json`；服务拒绝（HTTP 400，或 422 且诊断指向输入内容结构）时恢复上次被接受的版本，接上本轮新加的条目后重试一次。本轮工具执行后只在末尾追加图片的编辑接在本轮输出之后，保持已有 reasoning 的前缀不变；本轮已经有的条目在被采纳的编辑里重复出现时只在实时视图里去掉一次，被拒时仍随本轮条目补回。
-- 离线编辑：恢复会话时，`transcript.json` 的摘要和 `meta.json` 里记的不一致就先从 `transcript.last_good.json` 读，下一次请求前再按手动编辑采纳；服务拒绝时新加的对话消息仍能保住。
+- 离线编辑：恢复会话时，`transcript.json` 的摘要和 `meta.json` 里记的不一致就先从 `transcript.last_good.json` 读，下一次请求前再按手动编辑采纳；服务拒绝时新加的对话消息仍能保住。摘要用 SHA3-256 增量维护，旧会话 meta 里的 SHA-256 摘要仍能识别。每次请求和工具调用前先用文件大小和修改时间判断 `transcript.json` 是否变过，没变就跳过读取和哈希。
 - Responses 回复：保留 message 的 `phase`；`input_transformations` 里标为 `removed` 的 reasoning item 从 transcript 中删掉并记入 journal。
 - Windows 文件与终端：原子写改名和读取在文件被其它进程短暂占用时重试；启动时把控制台输入输出代码页设为 UTF-8，避免中文乱码。
 - 崩溃诊断：断言失败或越界访问时，宿主设置的断言处理程序往 `.state/last_error.txt` 写一行诊断。随后程序按默认方式崩溃。

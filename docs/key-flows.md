@@ -67,7 +67,7 @@ flowchart TD
 | `config.json` | 建会话 / 覆盖参数时 |
 | `session.json` | 建会话时（id、cwd、created、interactive） |
 | `task.md` | headless 启动前 |
-| `transcript.json` | 每次模型接受的请求后、每个工具调用前后重写 |
+| `transcript.json` | 每次模型接受的请求后、每个工具调用前后保存，正常只追加新增 item |
 | `.state/meta.json` | 每次 `save_transcript` 与结束时 |
 | `.state/transcript.last_good.json` | 被服务接受的 transcript 备份 |
 | `log/journal.jsonl` | 模型调用、工具调用、编辑、中断、结束等结构化记录 |
@@ -160,9 +160,10 @@ flowchart TD
 
 `save_transcript(agent, good)`：
 
-1. 写 `transcript.json`，记录内容 sha256 到 `agent.transcript_sha` 和 `meta.transcript_sha`，更新 `saved_len`。
-2. `good && !edited_pending` 时把同一份字节原子写入 `.state/transcript.last_good.json`。
-3. 写 `.state/meta.json`。
+1. 写 `transcript.json`。items 只是追加时，把新 item 编成块写到收尾后缀原来所在的位置，再补上后缀并截断文件；结构变化（采纳编辑、拒绝后恢复、删除 reasoning、启动时补工具结果）时整份重写并原子替换。新格式固定为 `TRANSCRIPT_HEAD` + 若干 item 块 + `TRANSCRIPT_TAIL`，所以整份重写和追加得到同样的字节布局。
+2. SHA3-256 上下文只维护收尾后缀之前的内容，追加时更新新增字节，算摘要时再补后缀；记录到 `agent.transcript_sha` 和 `meta.transcript_sha`，更新 `saved_len`。旧会话 meta 里的 SHA-256 摘要只在启动时用来识别未改动内容。
+3. `good && !edited_pending` 时更新 `.state/transcript.last_good.json`；能确认旧备份是当前 items 的前缀且文件没被改过时同样只追加新 item，否则整份重写。
+4. 记录文件大小和修改时间，写 `.state/meta.json`。
 
 `save_mid_turn`（工具调用前、每个结果后）以 `good=false` 保存，并在保存前先调用 `load_transcript_if_edited(mid_turn = true)`。
 
@@ -170,9 +171,9 @@ flowchart TD
 
 `load_transcript_if_edited` 在每次请求前、每个工具调用后调用：
 
-1. 读文件并比较 sha256；与 `transcript_sha` 相同则返回。
+1. 先用文件大小和修改时间与上次写出时比较，相同则直接返回。变了才读文件并比较 SHA3-256 摘要；与 `transcript_sha` 相同则返回。
 2. 把文件解析成 items（支持 `{"items": [...]}` 或直接数组，JSON5）。解析失败只追加一条 harness 提示，视为编辑无效。
-3. 计算本轮未落盘的 tail：通常从 `saved_len` 起；本轮工具执行中（`mid_turn && has_step_len`）从 `step_len` 起。
+3. 计算本轮还没写进文件的 tail：通常从 `saved_len` 起；本轮工具执行中（`mid_turn && has_step_len`）从 `step_len` 起。
 4. 第一次采纳时把 tail 存入 `edit_tail`；后续编辑保留它，以便被服务拒绝时能恢复本轮的输出。实时视图里去掉与编辑后文件重复的条目，避免重复显示。
 5. 特例：`mid_turn` 时若编辑只是在文件末尾追加了图片消息，且文件已有前缀与内存一致，就把本轮输出接在编辑后的文件之后，保持已有 reasoning 的前缀不变。
 6. 标记 `edited_pending = true`，`meta.transcript_edits += 1`，写 journal 并发 Notice。

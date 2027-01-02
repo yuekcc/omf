@@ -230,7 +230,7 @@ SDK 只提供一个原子标志。
 - 决定并发方式。交互宿主通常在 worker 线程里调用 `submit`，主线程继续读输入。
 - 在 `run_turn` 返回后显示 `Turn_Result.summary`，或者用 `agent_finish` 写入 `result.md` 和 `meta.json`。
 
-`save_transcript(&agent, good)` 可用于手动保存。`good` 为 true 且当前没有待确认的手动编辑时，同时更新 `transcript.last_good.json`。`agent_finish` 内部会保存 transcript 和 meta。
+`save_transcript(&agent, good)` 可用于手动保存。正常只追加新增 item，结构变化时整份重写。`good` 为 true 且当前没有待确认的手动编辑时，同时更新 `transcript.last_good.json`。`agent_finish` 内部会保存 transcript 和 meta。
 
 ## 其他公开接口
 
