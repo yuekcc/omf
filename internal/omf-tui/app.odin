@@ -422,7 +422,7 @@ app_finish_turn :: proc(app: ^App, ev: ^Ui_Event) {
 		omf.interrupted(app.agent)
 		omf.agent_clear_interrupt(app.agent)
 		app_append_plain(app, "[interrupted]")
-	case omf.STATUS_ERROR:
+	case omf.STATUS_ERROR, omf.STATUS_CONTEXT_FULL:
 		app_append_error(app, ev.summary)
 	case omf.STATUS_DONE, omf.STATUS_REPLIED:
 		if len(ev.summary) > 0 {

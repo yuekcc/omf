@@ -24,7 +24,8 @@ run_headless :: proc(agent: ^omf.Agent, task: string) -> int {
 		return 130
 	}
 	omf.agent_finish(agent, result.status, result.summary)
-	if result.status == omf.STATUS_ERROR || result.status == omf.STATUS_MAX_TURNS {
+	if result.status == omf.STATUS_ERROR || result.status == omf.STATUS_MAX_TURNS ||
+	   result.status == omf.STATUS_CONTEXT_FULL {
 		return 1
 	}
 	return 0
