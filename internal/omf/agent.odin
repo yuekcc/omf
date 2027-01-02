@@ -403,11 +403,9 @@ transcript_save_full :: proc(agent: ^Agent, path: string) -> bool {
 	sha3.update(&agent.transcript_hash, raw[:tail])
 	agent.transcript_hash_valid = true
 	agent.transcript_sha = sha3_digest_with_hex(&agent.transcript_hash, TRANSCRIPT_TAIL)
-	agent.transcript_file_known = strings.has_suffix(string(raw), TRANSCRIPT_TAIL)
+	agent.transcript_file_known = true
 	agent.transcript_dirty = false
-	if !transcript_refresh_stat(agent, path) {
-		return true
-	}
+	transcript_refresh_stat(agent, path)
 	return true
 }
 
@@ -473,7 +471,7 @@ save_last_good :: proc(agent: ^Agent) {
 	agent.good_items = len(agent.items)
 	agent.good_tail = tail
 	agent.good_size = i64(len(raw))
-	agent.good_known = strings.has_suffix(string(raw), TRANSCRIPT_TAIL)
+	agent.good_known = true
 	agent.good_prefix = true
 	if good_size, good_mtime, good_stat := file_stat(good_path); good_stat {
 		agent.good_size = good_size
@@ -585,11 +583,21 @@ load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 		append(&agent.edit_tail, ..tail)
 	}
 	// 实时视图里文件已有的条目不再重复；被拒时整份编辑作废，edit_tail 仍保留全部本轮条目。
+	// 只去掉文件比编辑前前缀多出来的拷贝，场里本来就有的相同条目不能算到本轮头上。
 	filtered := make([dynamic]json.Value, 0, len(tail))
-	for item in tail {
-		if !items_contain(items, item) {
-			append(&filtered, item)
+	for item, index in tail {
+		file_count := items_count(items, item)
+		prefix_count := items_count(agent.items[:start], item)
+		tail_seen := 0
+		for previous in tail[:index] {
+			if json_equal(previous, item) {
+				tail_seen += 1
+			}
 		}
+		if tail_seen < file_count - prefix_count {
+			continue
+		}
+		append(&filtered, item)
 	}
 	tail = filtered[:]
 	append_view := mid_turn && len(extra) > 0 && len(items) >= before && before <= len(agent.items) &&
@@ -644,15 +652,16 @@ load_transcript_if_edited :: proc(agent: ^Agent, mid_turn: bool = false) {
 	)
 }
 
-// items_contain 报告一段 item 里有没有和 item 结构相同的一条。
+// items_count 数一段 item 里有多少条和 item 结构相同。
 @(private)
-items_contain :: proc(items: []json.Value, item: json.Value) -> bool {
+items_count :: proc(items: []json.Value, item: json.Value) -> int {
+	count := 0
 	for candidate in items {
 		if json_equal(candidate, item) {
-			return true
+			count += 1
 		}
 	}
-	return false
+	return count
 }
 
 // image_message 报告一个 item 是不是只带文字和图片的用户消息（至少一张图片）。
@@ -780,18 +789,23 @@ load_transcript_into :: proc(agent: ^Agent) -> bool {
 		}
 	}
 	loaded, items, _ := parse_transcript(raw)
+	if !loaded && used_good {
+		// last_good 坏了时退回原始 transcript.json，别拿空内容把有效对话盖掉。
+		if data_loaded, data_items, _ := parse_transcript(data); data_loaded {
+			loaded = true
+			items = data_items
+			raw_sha = data_sha
+			used_good = false
+		}
+	}
 	rebuilt := make([dynamic]json.Value, 0, len(items))
 	if loaded {
 		append(&rebuilt, ..items)
 		agent.transcript_sha = raw_sha
 	} else if good_data, good_ok := read_bytes(good); good_ok {
 		// transcript.json 坏了：退回上一份确认可用的。
-		if good_value, parse_ok := json.parse_string(repair_utf8(string(good_data)), .JSON5, true); parse_ok == nil {
-			if good_object, good_is_object := object_of(good_value); good_is_object {
-				if good_items, has_good := obj_array(good_object, "items"); has_good {
-					append(&rebuilt, ..good_items[:])
-				}
-			}
+		if good_loaded, good_items, _ := parse_transcript(good_data); good_loaded {
+			append(&rebuilt, ..good_items)
 		}
 		agent.transcript_sha = ""
 	} else {
@@ -1306,6 +1320,7 @@ run_tool_call :: proc(agent: ^Agent, call: Tool_Call, index: int) -> (interrupte
 
 // ask 追加一条来自人的消息，消息里点名的图片也一起附上。
 ask :: proc(agent: ^Agent, text: string) {
+	load_transcript_if_edited(agent)
 	found, problems := find_images(text, agent.cfg.workdir, agent.cfg.image_max_bytes)
 	for problem in problems {
 		notify(agent, fmt.aprintf("[harness] {}", problem))

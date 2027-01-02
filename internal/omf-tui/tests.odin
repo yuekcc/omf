@@ -301,6 +301,30 @@ test_tool_display_name_and_bash_result :: proc(t: ^testing.T) {
 	testing.expect_value(t, bash_result_body(timeout_out), "partial")
 }
 
+// 目标：headless 续会话时先采纳离线编辑，再保存新任务。
+@(test)
+test_headless_resume_keeps_offline_edit :: proc(t: ^testing.T) {
+	home := test_home("omf-tui-edited")
+	testing.expect(t, home != "")
+	defer os.remove_all(home)
+	first := omf.agent_new(home, false)
+	omf.ask(&first, "old")
+	testing.expect(t, omf.save_transcript(&first, true))
+
+	edited := `{"items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"edited offline"}]}]}`
+	testing.expect(t, os.write_entire_file_from_string(omf.transcript_path(&first), edited) == nil)
+
+	second := omf.agent_new(home, false)
+	testing.expect(t, prepare_headless_task(&second, "new task"))
+	data, read_error := os.read_entire_file(omf.transcript_path(&second), context.allocator)
+	defer delete(data)
+	testing.expect_value(t, read_error, os.Error(nil))
+	text := string(data)
+	testing.expect(t, strings.contains(text, "edited offline"))
+	testing.expect(t, strings.contains(text, "new task"))
+	testing.expect(t, !strings.contains(text, "old"))
+}
+
 // 目标：回合出错或中断时，只显示到一半的流式文字被丢掉，不留在会话视图里。
 @(test)
 test_app_discards_partial_stream_on_error :: proc(t: ^testing.T) {

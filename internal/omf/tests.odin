@@ -1815,3 +1815,86 @@ test_cache_instructions_for_astra :: proc(t: ^testing.T) {
 	input, _ = obj_array(body, "input")
 	testing.expect_value(t, len(input), 1)
 }
+
+// 目标：调用 ask 后再保存时，先采纳离线编辑，不能被整份重写盖掉。
+@(test)
+test_ask_adopts_offline_transcript_edit :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-ask-edit-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	first := agent_new(home, true)
+	first.cfg = default_config(home, true)
+	append_item(&first, provider_note("accepted"))
+	testing.expect(t, save_transcript(&first, true))
+
+	write_transcript_labels(transcript_path(&first), []string{"edited"})
+	resumed := agent_new(home, true)
+	testing.expect(t, start(&resumed))
+	ask(&resumed, "new question")
+	testing.expect(t, save_transcript(&resumed, true))
+	text, text_ok := read_text(transcript_path(&resumed))
+	testing.expect(t, text_ok)
+	testing.expect(t, strings.contains(text, "edited"))
+	testing.expect(t, strings.contains(text, "new question"))
+	testing.expect(t, !strings.contains(text, "accepted"))
+}
+
+// 目标：last_good 损坏且 meta 摘要过期时，从仍然有效的 transcript.json 恢复。
+@(test)
+test_corrupt_last_good_recovers_from_transcript :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-bad-good-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	first := agent_new(home, true)
+	first.cfg = default_config(home, true)
+	append_item(&first, provider_note("one"))
+	testing.expect(t, save_transcript(&first, true))
+
+	write_transcript_labels(transcript_path(&first), []string{"one", "two"})
+	good_path := join_path(first.state_dir, "transcript.last_good.json")
+	testing.expect(t, write_bytes_atomic(good_path, transmute([]byte)string(`{"items": [`)))
+
+	resumed := agent_new(home, true)
+	testing.expect(t, start(&resumed))
+	testing.expect_value(t, len(resumed.items), 2)
+	testing.expect_value(t, item_text(resumed.items[0]), "one")
+	testing.expect_value(t, item_text(resumed.items[1]), "two")
+	testing.expect(t, save_transcript(&resumed, true))
+	value, read_ok := read_json_file(transcript_path(&resumed))
+	testing.expect(t, read_ok)
+	object, _ := object_of(value)
+	items, _ := obj_array(object, "items")
+	testing.expect_value(t, len(items), 2)
+}
+
+// 目标：本轮条目和历史条目结构相同时，采纳编辑不会把本轮条目误当重复项删掉。
+@(test)
+test_transcript_edit_dedupe_keeps_matching_turn_item :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect_value(t, temp_error, os.Error(nil))
+	home := join_path(temp, fmt.aprintf("omf-dedupe-{}", random_suffix(8)))
+	defer os.remove_all(home)
+
+	agent := agent_new(home, true)
+	agent.cfg = default_config(home, true)
+	append_item(&agent, provider_note("same"))
+	append_item(&agent, provider_note("prefix"))
+	testing.expect(t, save_transcript(&agent, true))
+	agent.step_len = agent.saved_len
+	agent.has_step_len = true
+	append_item(&agent, provider_note("same"))
+	append_item(&agent, provider_note("turn item"))
+
+	write_transcript_labels(transcript_path(&agent), []string{"same", "edited"})
+	load_transcript_if_edited(&agent, mid_turn = true)
+	testing.expect_value(t, len(agent.items), 4)
+	testing.expect_value(t, item_text(agent.items[0]), "same")
+	testing.expect_value(t, item_text(agent.items[1]), "edited")
+	testing.expect_value(t, item_text(agent.items[2]), "same")
+	testing.expect_value(t, item_text(agent.items[3]), "turn item")
+}
+
