@@ -1007,6 +1007,106 @@ test_sse_parser_chunks :: proc(t: ^testing.T) {
 	testing.expect_value(t, obj_string(object, "status", ""), "completed")
 }
 
+// 目标：正常追加时 transcript.json 只写新增部分，last_good 也跟着增量更新。
+@(test)
+test_transcript_incremental_append :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect(t, temp_error == nil)
+	home := join_path(temp, fmt.aprintf("omf-inc-write-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	agent := agent_new(home, true)
+	agent.cfg = default_config(home, true)
+	append_item(&agent, provider_note("one"))
+	testing.expect(t, save_transcript(&agent, true))
+	before, before_ok := read_text(transcript_path(&agent))
+	testing.expect(t, before_ok)
+	testing.expect(t, strings.has_prefix(before, TRANSCRIPT_HEAD))
+	testing.expect(t, strings.has_suffix(before, TRANSCRIPT_TAIL))
+
+	append_item(&agent, provider_note("two"))
+	append_item(&agent, provider_note("three"))
+	testing.expect(t, save_transcript(&agent, false))
+	after, after_ok := read_text(transcript_path(&agent))
+	testing.expect(t, after_ok)
+	old_prefix := before[:len(before) - len(TRANSCRIPT_TAIL)]
+	testing.expect(t, strings.has_prefix(after, old_prefix))
+	testing.expect(t, strings.has_suffix(after, TRANSCRIPT_TAIL))
+	testing.expect_value(t, agent.transcript_sha, sha3_hex(after))
+	testing.expect_value(t, agent.transcript_size, i64(len(after)))
+
+	value, read_ok := read_json_file(transcript_path(&agent))
+	testing.expect(t, read_ok)
+	object, _ := object_of(value)
+	items, _ := obj_array(object, "items")
+	testing.expect_value(t, len(items), 3)
+	testing.expect_value(t, item_text(items[2]), "three")
+
+	append_item(&agent, provider_note("four"))
+	testing.expect(t, save_transcript(&agent, true))
+	good_text, good_ok := read_text(join_path(agent.state_dir, "transcript.last_good.json"))
+	testing.expect(t, good_ok)
+	current_text, current_ok := read_text(transcript_path(&agent))
+	testing.expect(t, current_ok)
+	testing.expect_value(t, good_text, current_text)
+}
+
+// 目标：旧会话 meta.json 里保存的是 SHA-256 摘要时，续会话仍能识别内容未改动。
+@(test)
+test_legacy_sha256_meta_is_accepted :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect(t, temp_error == nil)
+	home := join_path(temp, fmt.aprintf("omf-legacy-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	agent := agent_new(home, true)
+	agent.cfg = default_config(home, true)
+	append_item(&agent, provider_note("kept"))
+	testing.expect(t, save_transcript(&agent, true))
+	text, text_ok := read_text(transcript_path(&agent))
+	testing.expect(t, text_ok)
+	meta_path := join_path(agent.state_dir, "meta.json")
+	meta_value, meta_ok := read_json_file(meta_path)
+	testing.expect(t, meta_ok)
+	meta_object, _ := object_of(meta_value)
+	meta_object["transcript_sha"] = json.String(sha256_hex(text))
+	_, written := write_json_file(meta_path, meta_object)
+	testing.expect(t, written)
+
+	resumed := agent_new(home, true)
+	testing.expect(t, start(&resumed))
+	testing.expect_value(t, len(resumed.items), 1)
+	testing.expect_value(t, item_text(resumed.items[0]), "kept")
+	testing.expect_value(t, resumed.transcript_sha, sha3_hex(text))
+	testing.expect_value(t, resumed.meta.transcript_edits, i64(0))
+}
+
+// 目标：transcript.json 被截断时，续会话从 last_good 恢复内容，下一次保存修复文件。
+@(test)
+test_truncated_transcript_recovers_last_good :: proc(t: ^testing.T) {
+	temp, temp_error := os.temp_directory(context.allocator)
+	testing.expect(t, temp_error == nil)
+	home := join_path(temp, fmt.aprintf("omf-trunc-{}", random_suffix(8)))
+	defer os.remove_all(home)
+	first := agent_new(home, true)
+	first.cfg = default_config(home, true)
+	append_item(&first, provider_note("accepted"))
+	testing.expect(t, save_transcript(&first, true))
+	truncated := write_bytes_atomic(transcript_path(&first), transmute([]byte)string(`{"items": [`))
+	testing.expect(t, truncated)
+
+	resumed := agent_new(home, true)
+	testing.expect(t, start(&resumed))
+	testing.expect_value(t, len(resumed.items), 1)
+	testing.expect_value(t, item_text(resumed.items[0]), "accepted")
+	load_transcript_if_edited(&resumed)
+	testing.expect(t, save_transcript(&resumed, true))
+	value, read_ok := read_json_file(transcript_path(&resumed))
+	testing.expect(t, read_ok)
+	object, _ := object_of(value)
+	items, _ := obj_array(object, "items")
+	testing.expect_value(t, len(items), 1)
+	testing.expect_value(t, item_text(items[0]), "accepted")
+}
+
 // 目标：连续 3 次 incomplete 响应会以错误结束，不会无限重试。
 @(test)
 test_incomplete_replies_stop :: proc(t: ^testing.T) {
@@ -1446,18 +1546,18 @@ test_windows_bash_kills_child_processes :: proc(t: ^testing.T) {
 	}
 }
 
-// 目标：sha256_hex 的结果存进 agent.transcript_sha 后，不依赖调用线程的临时分配器。
+// 目标：sha3_hex 的结果存进 agent.transcript_sha 后，不依赖调用线程的临时分配器。
 @(test)
-test_sha256_hex_outlives_temp_allocator :: proc(t: ^testing.T) {
+test_sha3_hex_outlives_temp_allocator :: proc(t: ^testing.T) {
 	saved := context.temp_allocator
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	context.temp_allocator = mem.dynamic_arena_allocator(&arena)
-	digest := sha256_hex("abc")
+	digest := sha3_hex("abc")
 	context.temp_allocator = saved
 	mem.dynamic_arena_destroy(&arena)
 	defer delete(digest, context.allocator)
-	testing.expect_value(t, digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+	testing.expect_value(t, digest, "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
 }
 
 // 目标：离线改过的 transcript.json 在恢复时先当待接受的编辑，不直接覆盖 last_good。
@@ -1481,7 +1581,7 @@ test_offline_transcript_edit_is_provisional :: proc(t: ^testing.T) {
 	testing.expect_value(t, item_text(resumed.items[0]), "accepted")
 	good_data, good_ok := read_bytes(join_path(resumed.state_dir, "transcript.last_good.json"))
 	testing.expect(t, good_ok)
-	testing.expect_value(t, resumed.transcript_sha, sha256_hex(string(good_data)))
+	testing.expect_value(t, resumed.transcript_sha, sha3_hex(string(good_data)))
 
 	// 下一轮请求前，离线编辑才被当作手动编辑采纳，服务还没接受。
 	load_transcript_if_edited(&resumed)
